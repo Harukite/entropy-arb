@@ -133,6 +133,41 @@ python3 main.py --symbol SNDK --hedge lighter-rh
 约为 1.0），因此其表格与建议值可直接填入配置。`--hours 24`
 可只分析最近数据；溢价中枢会漂移，请定期重新分析并更新 `config.yaml`。
 
+### 参数保鲜：`tools/monitor.py`
+
+「定期重新测量」是最容易被忽略的一步。`tools/monitor.py` 把它自动化：
+用最近的分钟数据重新测量溢价中枢，并用你**当前** `config.yaml` 里的阈值
+回放这段数据，一旦参数失效就告警。
+
+```bash
+python3 tools/monitor.py                        # 跑一次（配合 cron/systemd）
+python3 tools/monitor.py --interval 3600        # 常驻，每小时检查
+python3 tools/monitor.py --webhook https://...  # POST {"text": ...}
+```
+
+退出码 0 正常 / 1 警告 / 2 严重，可直接被 cron 判断。每条规则带独立冷却
+（`--cooldown-sec`，默认 6 小时），持续存在的问题不会每次都轰炸；但级别从
+警告升为严重时会立即再次通知。
+
+| 规则 | 触发条件 | 级别 |
+|---|---|---|
+| `midline_drift` | 实测中位数与配置 `midline_bps` 相差 ≥ 2 / 4 bps | WARN / CRIT |
+| `one_sided` | 用你的阈值回放，一个方向的触发数 ≥ 另一方向的 5 倍，或某方向从不触发 | WARN / CRIT |
+| `no_signal` | 两个方向都几乎不再触发（相对当前波动，带宽过宽） | WARN |
+| `overfiring` | 某方向在超过 50% 的分钟触发（带宽过窄，易吃逆向选择） | WARN |
+| `data_stale` | 最新一行数据超过 10 分钟未更新——采集器或行情已断 | CRIT |
+| `data_gaps` / `data_quality` | 窗口内缺失分钟 > 20%，或每分钟平均采样 < 45/60 | WARN |
+| `volatility_shift` | 近期溢价标准差低于基线 0.5 倍或高于 2 倍 | WARN |
+| `fill_quality` / `trade_skew` | 存在 `logs/trades.csv` 时：实际收益 < 预期的 60%，或实际成交严重单边 | WARN |
+
+其中最值得盯的是 `one_sided`。中枢只是略微偏离时，仓位只会缓慢漂移；
+而一旦某个方向彻底打不开，仓位就只能单向堆积直到打满 `max_position_usd`，
+本该赚钱的那次溢价往返永远不会发生。这条规则能在持仓上限被打满之前，
+直接从采集数据里把它看出来。
+
+上表所有阈值都可以用命令行参数调整（`--drift-warn`、`--skew-ratio`、
+`--max-age-min` 等）；加 `--json` 可输出同样内容的机器可读格式。
+
 ## 配置说明
 
 策略在 `config.yaml`（严格校验——未知键名直接报错），密钥在 `.env`。
@@ -198,6 +233,7 @@ entropy_arb/engine.py    双交易所策略主循环
 entropy_arb/dashboard.py Rich 终端仪表盘
 entropy_arb/recorder.py  分钟级盘口数据采集
 tools/analyze.py         minutes.csv -> 阈值建议
+tools/monitor.py         配置失效告警
 tests/                   python3 -m pytest tests/
 ```
 

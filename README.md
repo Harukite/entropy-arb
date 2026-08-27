@@ -145,6 +145,44 @@ suggestions translate directly into config values. `--hours 24` restricts to
 recent data; premiums drift, so re-run it regularly and update
 `config.yaml`.
 
+### Staying current: `tools/monitor.py`
+
+Re-measuring by hand is the step everyone skips. `tools/monitor.py` does it
+on a schedule: it re-derives the premium from recent minute data, replays
+your **current** `config.yaml` thresholds against that data, and alerts when
+something has moved.
+
+```bash
+python3 tools/monitor.py                        # one shot (cron/systemd)
+python3 tools/monitor.py --interval 3600        # keep running, hourly
+python3 tools/monitor.py --webhook https://...  # POST {"text": ...}
+```
+
+It exits 0 clean / 1 warnings / 2 critical, so cron can gate on it. Alerts
+carry a per-rule cooldown (`--cooldown-sec`, default 6 h) so a standing
+condition does not notify every tick, and escalate immediately when a
+warning becomes critical.
+
+| rule | fires when | severity |
+|---|---|---|
+| `midline_drift` | measured median vs configured `midline_bps` differs by ≥ 2 / 4 bps | WARN / CRIT |
+| `one_sided` | replaying your thresholds, one direction fires ≥ 5× the other — or never | WARN / CRIT |
+| `no_signal` | neither direction reaches the band any more (band too wide for the regime) | WARN |
+| `overfiring` | one direction fires in > 50% of minutes (band too tight — adverse selection) | WARN |
+| `data_stale` | newest minute row older than 10 min — recorder or feeds are down | CRIT |
+| `data_gaps` / `data_quality` | > 20% of minutes missing, or < 45 of 60 samples/min | WARN |
+| `volatility_shift` | recent premium std is < 0.5× or > 2× the long baseline | WARN |
+| `fill_quality` / `trade_skew` | with `logs/trades.csv`: realized edge < 60% of expected, or executions heavily one-sided | WARN |
+
+`one_sided` is the one to watch. A midline that is merely a little wrong
+still drifts slowly; a midline that kills one direction outright means
+inventory can only accumulate until it hits `max_position_usd` — and the
+premium round trip that was supposed to pay for it never happens. The rule
+catches that from the recorded data before the position cap does.
+
+Every threshold above is a flag (`--drift-warn`, `--skew-ratio`,
+`--max-age-min`, …); `--json` emits the same report machine-readably.
+
 ## Configuration
 
 Strategy lives in `config.yaml` (validated — unknown keys are startup
@@ -214,6 +252,7 @@ entropy_arb/engine.py    the two-venue strategy loop
 entropy_arb/dashboard.py Rich terminal dashboard
 entropy_arb/recorder.py  1-minute orderbook bars
 tools/analyze.py         minutes.csv -> suggested thresholds
+tools/monitor.py         alerts when config.yaml has gone stale
 tests/                   python3 -m pytest tests/
 ```
 

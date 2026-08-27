@@ -1,0 +1,253 @@
+"""Monitor rules: drift, one-sided firing, band fit, data health, fills.
+
+Run:  python3 -m pytest tests/  (or  python3 tests/test_monitor.py)
+"""
+import csv
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from tools.monitor import (  # noqa: E402
+    AlertState, Stats, Thresholds, build_parser, evaluate, firings, load_rows,
+    load_trades, suggest, summarize)
+from entropy_arb.recorder import HEADER  # noqa: E402
+
+T0 = 1_700_000_000 // 60          # some minute boundary
+E_SPREAD, H_SPREAD = 3.0, 1.2     # bps, split around each mid
+
+
+def write_csv(path, prems, *, samples=60, start=T0, px=100.0, step=1):
+    """Minute rows whose executable edges are consistent with `prems`."""
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(HEADER)
+        for i, prem in enumerate(prems):
+            h_bid, h_ask = px * (1 - H_SPREAD / 2e4), px * (1 + H_SPREAD / 2e4)
+            e_mid = px * (1 + prem / 1e4)
+            e_bid, e_ask = e_mid * (1 - E_SPREAD / 2e4), e_mid * (1 + E_SPREAD / 2e4)
+            sell = (e_bid / h_ask - 1) * 1e4
+            buy = (h_bid / e_ask - 1) * 1e4
+            ts = (start + i * step) * 60
+            w.writerow([ts, "x", f"{e_bid:.10g}", f"{e_ask:.10g}",
+                        f"{h_bid:.10g}", f"{h_ask:.10g}",
+                        prem, prem, prem, prem, prem, 0.0,
+                        f"{sell:.4f}", f"{sell:.4f}",
+                        f"{buy:.4f}", f"{buy:.4f}", samples])
+    return path
+
+
+def opts(**kw):
+    o = build_parser().parse_args([])
+    o.now = (T0 + 200) * 60          # "now" sits just past the fixtures
+    o.csv = "logs/minutes.csv"
+    for k, v in kw.items():
+        setattr(o, k, v)
+    return o
+
+
+def rules(alerts):
+    return {a.rule for a in alerts}
+
+
+def sev(alerts, rule):
+    return next(a.severity for a in alerts if a.rule == rule)
+
+
+# ------------------------------------------------------------------- loading
+
+def test_load_and_summarize():
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [1.0, 3.0, 5.0, 7.0, 9.0])
+    rows = load_rows(path, hours=0, min_samples=10, now=(T0 + 10) * 60)
+    st = summarize(rows)
+    assert st.n == 5
+    assert abs(st.median - 5.0) < 1e-9
+    assert abs(st.mean - 5.0) < 1e-9
+    assert st.mean_samples == 60
+    assert st.missing_frac == 0.0
+    # sell edge is the premium minus both half-spreads; buy edge is its mirror
+    assert abs(st.sell_max[-1] - (9.0 - E_SPREAD / 2 - H_SPREAD / 2)) < 0.05
+    assert abs(st.buy_max[-1] - (-9.0 - E_SPREAD / 2 - H_SPREAD / 2)) < 0.05
+
+
+def test_hours_window_and_min_samples():
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [1.0] * 10, samples=5)          # all below min_samples
+    assert load_rows(path, 0, 10, now=(T0 + 10) * 60) == []
+    write_csv(path, [1.0] * 120)
+    now = (T0 + 120) * 60
+    assert len(load_rows(path, hours=1.0, min_samples=10, now=now)) == 60
+
+
+def test_missing_minutes_detected():
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [1.0] * 20, step=2)             # every other minute only
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 40) * 60))
+    assert 0.45 < st.missing_frac < 0.55
+
+
+# --------------------------------------------------------------------- rules
+
+def test_firing_math_matches_engine_hurdles():
+    st = Stats(n=3, sell_max=[5.0, 9.0, 12.0], buy_max=[0.0, 2.0, 4.0])
+    thr = Thresholds(midline_bps=5.0, upper_bps=4.0, lower_bps=4.0)
+    # SELL hurdle 9.0, BUY hurdle -1.0
+    assert firings(st, thr, fees_bps=0.0) == (2, 3)
+    assert firings(st, thr, fees_bps=1.0) == (1, 3)   # fees raise both hurdles
+
+
+def test_midline_drift_warn_and_crit():
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0] * 60)
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 60) * 60
+    a = evaluate(st, None, Thresholds(2.5, 4.0, 4.0), None, o)
+    assert sev(a, "midline_drift") == "WARN"
+    assert "TOO LOW" in next(x for x in a if x.rule == "midline_drift").detail
+    a = evaluate(st, None, Thresholds(10.0, 4.0, 4.0), None, o)
+    assert sev(a, "midline_drift") == "CRIT"
+    assert "TOO HIGH" in next(x for x in a if x.rule == "midline_drift").detail
+    # a midline that matches the data raises nothing
+    assert "midline_drift" not in rules(
+        evaluate(st, None, Thresholds(5.0, 4.0, 4.0), None, o))
+
+
+def test_one_sided_is_critical_when_a_direction_is_dead():
+    # premium parked at +5: with midline 0 only SELL can ever fire
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0 + (i % 5) for i in range(60)])
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 60) * 60
+    a = evaluate(st, None, Thresholds(0.0, 1.0, 1.0), None, o)
+    assert sev(a, "one_sided") == "CRIT"
+    assert "BUY entropy never fires" in next(
+        x for x in a if x.rule == "one_sided").title
+
+
+def test_balanced_thresholds_are_quiet():
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    prems = [5.0 + 4.0 * (1 if i % 2 else -1) for i in range(60)]
+    st = summarize(load_rows(path if write_csv(path, prems) else path, 0, 10,
+                             now=(T0 + 60) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 60) * 60
+    a = evaluate(st, None, Thresholds(5.0, 1.5, 1.5), None, o)
+    assert rules(a) == set(), [x.title for x in a]
+
+
+def test_band_too_wide_and_too_tight():
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0 + (i % 3) * 0.1 for i in range(60)])
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 60) * 60
+    assert "no_signal" in rules(evaluate(st, None, Thresholds(5.0, 50.0, 50.0),
+                                         None, o))
+    # midline 0 against a premium parked at +5: SELL clears its hurdle
+    # every single minute
+    assert "overfiring" in rules(evaluate(st, None, Thresholds(0.0, 1.0, 1.0),
+                                          None, o))
+
+
+def test_data_stale_short_circuits_everything():
+    st = summarize(load_rows(write_csv(os.path.join(tempfile.mkdtemp(), "m.csv"),
+                                       [5.0] * 60), 0, 10, now=(T0 + 60) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 60 + 120) * 60          # two hours later: nothing recorded
+    a = evaluate(st, None, Thresholds(5.0, 4.0, 4.0), None, o)
+    assert sev(a, "data_stale") == "CRIT"
+    # empty window is critical on its own and suppresses the rest
+    a = evaluate(Stats(), None, Thresholds(5.0, 4.0, 4.0), None, o)
+    assert [x.rule for x in a] == ["data_stale"]
+
+
+def test_data_quality_rules():
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0] * 40, samples=20, step=3)
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 120) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 120) * 60
+    got = rules(evaluate(st, None, Thresholds(5.0, 4.0, 4.0), None, o))
+    assert "data_gaps" in got and "data_quality" in got
+
+
+def test_volatility_shift_against_baseline():
+    o = opts(hours=0)
+    recent = Stats(n=60, std=6.0, span_h=1.0, sell_max=[], buy_max=[],
+                   median=5.0, mean=5.0, mean_samples=60, last_ts=o.now)
+    base = Stats(n=600, std=2.0, span_h=72.0, sell_max=[], buy_max=[],
+                 median=5.0, mean=5.0, mean_samples=60, last_ts=o.now)
+    a = evaluate(recent, base, Thresholds(5.0, 4.0, 4.0), None, o)
+    assert "volatility_shift" in rules(a)
+    base.std = 5.5                                  # comparable regime
+    assert "volatility_shift" not in rules(
+        evaluate(recent, base, Thresholds(5.0, 4.0, 4.0), None, o))
+
+
+def test_fill_quality_and_trade_skew():
+    o = opts(hours=0)
+    st = Stats(n=60, std=3.0, span_h=1.0, median=5.0, mean=5.0,
+               mean_samples=60, last_ts=o.now,
+               sell_max=[9.0] * 30 + [0.0] * 30, buy_max=[2.0] * 30 + [0.0] * 30)
+    thr = Thresholds(5.0, 4.0, 4.0)
+    poor = {"n": 20, "sell": 10, "buy": 10, "exp": 100.0, "fill": 20.0}
+    assert "fill_quality" in rules(evaluate(st, None, thr, poor, o))
+    good = {"n": 20, "sell": 10, "buy": 10, "exp": 100.0, "fill": 95.0}
+    assert "fill_quality" not in rules(evaluate(st, None, thr, good, o))
+    skewed = {"n": 20, "sell": 20, "buy": 0, "exp": 100.0, "fill": 95.0}
+    assert "trade_skew" in rules(evaluate(st, None, thr, skewed, o))
+
+
+def test_load_trades_filters_window_and_failures():
+    path = os.path.join(tempfile.mkdtemp(), "t.csv")
+    now = 1_700_000_000.0
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["ts", "direction", "exp_edge_usd", "fill_edge_usd", "ok"])
+        w.writerow([now - 100, "sell_entropy", "1.0", "0.9", 1])
+        w.writerow([now - 200, "buy_entropy", "2.0", "1.8", 1])
+        w.writerow([now - 300, "sell_entropy", "5.0", "0.0", 0])   # failed
+        w.writerow([now - 99999, "sell_entropy", "9.0", "9.0", 1])  # too old
+    got = load_trades(path, hours=1.0, now=now)
+    assert got == {"n": 2, "sell": 1, "buy": 1, "exp": 3.0, "fill": 2.7}
+    assert load_trades(path + ".missing", 1.0, now) is None
+
+
+# ------------------------------------------------------------ suggest/cooldown
+
+def test_suggest_reproduces_analyze_shape():
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0 + (i % 11) - 5 for i in range(110)])
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 200) * 60))
+    s = suggest(st, fees_bps=0.0)
+    assert abs(s.midline_bps - 5.0) < 0.6
+    assert s.upper_bps >= 1.0 and s.lower_bps >= 1.0
+
+
+def test_cooldown_suppresses_then_escalates():
+    path = os.path.join(tempfile.mkdtemp(), "state.json")
+    a_warn = [type("A", (), {"rule": "midline_drift", "severity": "WARN"})()]
+    st = AlertState(path, cooldown_sec=3600)
+    assert len(st.filter(a_warn, 1000.0)) == 1
+    st.save()
+    st = AlertState(path, cooldown_sec=3600)
+    assert st.filter(a_warn, 1600.0) == []            # inside the cooldown
+    a_crit = [type("A", (), {"rule": "midline_drift", "severity": "CRIT"})()]
+    assert len(st.filter(a_crit, 1700.0)) == 1        # escalation always fires
+    st.save()
+    # condition clears -> state forgets it -> next occurrence alerts again
+    st = AlertState(path, cooldown_sec=3600)
+    assert st.filter([], 1800.0) == []
+    st.save()
+    assert len(AlertState(path, 3600).filter(a_warn, 1900.0)) == 1
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print(f"{name:50s} OK")

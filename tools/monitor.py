@@ -13,9 +13,12 @@ raises an alert when something has moved.
 Usage:
     python3 tools/monitor.py                          # one shot (cron/systemd)
     python3 tools/monitor.py --interval 3600           # keep running, hourly
-    python3 tools/monitor.py --webhook https://...     # POST {"text": ...}
+    python3 tools/monitor.py --webhook https://ntfy.sh/<topic>  # ntfy (auto-detected)
+    python3 tools/monitor.py --webhook https://hooks.slack.com/...  # Slack/飞书 {"text"}
     python3 tools/monitor.py --exec 'notify-send "$ARB_TITLE"'
     python3 tools/monitor.py --json                    # machine-readable
+    python3 tools/monitor.py --interval 3600 --record SNDK:lighter-rh
+                                       # also run the recorder as a child
 
 Exit code: 0 = clean, 1 = warnings, 2 = critical (usable as a cron gate).
 """
@@ -27,15 +30,18 @@ import json
 import math
 import os
 import random
+import signal
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO_ROOT)
 
 INFO, WARN, CRIT = "INFO", "WARN", "CRIT"
 _RANK = {INFO: 0, WARN: 1, CRIT: 2}
@@ -290,11 +296,12 @@ def evaluate(w: Windows, thr: Thresholds, sug: Thresholds, params: Params,
     if not recent.ok:
         out.append(Alert(
             "data_stale", CRIT, "no usable minute data",
-            f"no rows in the last {opt.hours:g}h of {opt.csv} — is the bot "
-            f"running? / 无可用数据",
-            "no parameter fixes this — check the process and both feeds in "
+            f"no rows in the last {opt.hours:g}h of {opt.csv} — file missing "
+            f"or the bot is not running (even --record-only writes it) / "
+            f"无可用数据",
+            "no parameter fixes this — start the bot and check both feeds in "
             "logs/engine.log; the recorder writes a row only when BOTH books "
-            "are fresh / 先检查进程与两路行情"))
+            "are fresh / 先启动采集，再检查两路行情"))
         return out
     if age_min > opt.max_age_min:
         out.append(Alert(
@@ -518,12 +525,15 @@ DATA_RULES = {"data_stale", "data_gaps", "data_quality"}
 
 
 def render(w: Windows, thr: Thresholds, sug: Thresholds, trades,
-           alerts: List[Alert], hold, opt, params: Optional[Params] = None) -> str:
+           alerts: List[Alert], hold, opt, params: Optional[Params] = None,
+           recorder: Optional[str] = None) -> str:
     recent = w.recent
     struct = w.long if w.long.ok and w.long.n >= opt.min_window_rows else recent
     sell_n, buy_n = firings(struct, thr, opt.fees_bps)
     L = [f"=== entropy-arb monitor — {recent.n} min over {recent.span_h:.1f}h "
          f"({opt.csv}) ==="]
+    if recorder:
+        L.append(recorder)
     L.append(f"premium   median {recent.median:+.2f}  mean {recent.mean:+.2f}  "
              f"std {recent.std:.2f}  p5 {recent.p5:+.2f}  p95 {recent.p95:+.2f} bps")
     if struct is not recent:
@@ -639,15 +649,318 @@ class AlertState:
                   file=sys.stderr)
 
 
-def post_webhook(url: str, text: str, timeout: float = 10.0) -> None:
-    body = json.dumps({"text": text}).encode()
-    req = urllib.request.Request(
-        url, data=body, headers={"Content-Type": "application/json"})
+NTFY_MAX_BYTES = 4096          # ntfy.sh default; longer messages are dropped
+NTFY_PRIORITY = {INFO: 3, WARN: 4, CRIT: 5}
+NTFY_TAGS = {INFO: "information_source", WARN: "warning",
+             CRIT: "rotating_light,warning"}
+
+
+def is_ntfy_url(url: str) -> bool:
+    """ntfy.sh (and *.ntfy.sh) topic URLs, as opposed to Slack-style webhooks."""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host == "ntfy.sh" or host.endswith(".ntfy.sh")
+
+
+def truncate_utf8(text: str, n: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= n:
+        return text
+    marker = "\n… truncated"
+    budget = max(n - len(marker.encode("utf-8")), 0)
+    return raw[:budget].decode("utf-8", errors="ignore") + marker
+
+
+def ntfy_payload(url: str, text: str, alerts: List[Alert]):
+    """(url, body, headers) for a native ntfy publish. Pure: no IO.
+
+    JSON-with-topic is posted at the server root (not the topic path): ntfy
+    only parses title/priority/tags from a JSON object at `/`; the same
+    blob posted to /<topic> shows up as a raw JSON notification. Slack-style
+    {"text": ...} would do the same.
+    """
+    parsed = urllib.parse.urlparse(url)
+    topic = parsed.path.strip("/")
+    worst = max(alerts, key=lambda a: _RANK[a.severity]) if alerts else None
+    sev = worst.severity if worst else INFO
+    title = (f"entropy-arb [{sev}] {len(alerts)} alert(s)" if alerts
+             else "entropy-arb")
+    body = json.dumps({
+        "topic": topic,
+        "title": title,
+        "message": truncate_utf8(text, NTFY_MAX_BYTES),
+        "priority": NTFY_PRIORITY[sev],
+        "tags": [t for t in NTFY_TAGS[sev].split(",") if t],
+    }, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    token = os.environ.get("NTFY_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    # JSON-with-topic is published at the server root; posting it to the
+    # topic URL makes ntfy treat the whole object as the message text.
+    publish = urllib.parse.urlunparse((parsed.scheme, parsed.netloc, "/",
+                                       "", "", ""))
+    return publish, body, headers
+
+
+def _ssl_context():
+    """Prefer certifi: python.org macOS builds ship without a CA bundle, so
+    urllib to ntfy.sh fails with CERTIFICATE_VERIFY_FAILED otherwise."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        import ssl
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return None
+
+
+def post_webhook(url: str, text: str, alerts: Optional[List[Alert]] = None,
+                 timeout: float = 10.0) -> None:
+    if is_ntfy_url(url):
+        dest, body, headers = ntfy_payload(url, text, alerts or [])
+    else:
+        dest, body, headers = url, json.dumps({"text": text}).encode(), \
+            {"Content-Type": "application/json"}
+    req = urllib.request.Request(dest, data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout,
+                                    context=_ssl_context()) as r:
             r.read()
     except (urllib.error.URLError, OSError, ValueError) as e:
         print(f"monitor: webhook failed: {e}", file=sys.stderr)
+
+
+# ------------------------------------------- optional recorder child process
+
+RECORDER_PROBE_SEC = 3.0        # a bad --hedge or config dies well inside this
+RECORDER_MIN_UPTIME = 60.0      # exiting sooner than this is a failed start
+RECORDER_MAX_FAILS = 3
+
+
+def parse_record(spec: str):
+    """'SNDK:lighter-rh' -> ('SNDK', 'lighter-rh').
+
+    The hedge name is checked by main.py's own --hedge choices rather than
+    here: monitor deliberately imports nothing from entropy_arb, so it cannot
+    see HEDGE_VENUES. A wrong name makes the child exit at once, which
+    _spawn() reports as a CRIT within seconds.
+    """
+    symbol, _, hedge = spec.partition(":")
+    symbol, hedge = symbol.strip(), hedge.strip()
+    if not symbol or not hedge:
+        raise SystemExit("monitor: --record wants SYMBOL:HEDGE, e.g. "
+                         "--record SNDK:lighter-rh / 需要 品种:对冲腿")
+    return symbol, hedge
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True                 # exists, just not ours to signal
+    except OSError:
+        return False
+    return True
+
+
+def pid_is_recorder(pid: int) -> bool:
+    """Whether `pid` is actually a recorder, not a recycled pid.
+
+    A pid file left behind by a hard kill, plus a pid the OS has since handed
+    to something else, would otherwise stop every later monitor from starting
+    a recorder. When `ps` cannot tell us, assume it is ours: refusing to
+    start is the safe direction, since two writers corrupt the CSV.
+    """
+    if not pid_alive(pid):
+        return False
+    try:
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return "--record-only" in out.stdout if out.returncode == 0 else True
+
+
+class Recorder:
+    """The child that writes the CSV this tool reads: main.py --record-only.
+
+    monitor is a reader by design, and --record does not change that: it just
+    also owns the writer, for the one-command case. Restricted to --interval
+    on purpose — a cron tick that spawned a recorder every run would leave
+    several processes appending to the same CSV.
+
+    The cwd is inherited rather than forced to REPO_ROOT: both processes have
+    to agree on what a relative logs/minutes.csv means.
+    """
+
+    def __init__(self, symbol: str, hedge: str, opt) -> None:
+        self.symbol, self.hedge = symbol, hedge
+        self.csv = opt.csv
+        self.log_path = opt.recorder_log
+        self.pid_path = opt.recorder_pid
+        self.max_age_min = opt.max_age_min
+        # long enough for the child to have written its first minute row
+        self.grace_sec = max(opt.max_age_min * 60.0, RECORDER_MIN_UPTIME)
+        self.cmd = [sys.executable, os.path.join(REPO_ROOT, "main.py"),
+                    "--record-only", "--symbol", symbol, "--hedge", hedge,
+                    "--config", opt.config, "--no-dashboard"]
+        self.proc: Optional[subprocess.Popen] = None
+        self.log_fh = None
+        self.started_at = 0.0
+        self.fails = 0
+        self.gave_up = False
+        self.status = "recorder  not started"
+
+    def warming_up(self, now: float) -> bool:
+        """True while our child is too young to have recorded anything."""
+        return (self.proc is not None and self.proc.poll() is None
+                and now - self.started_at < self.grace_sec)
+
+    def ensure(self, now: float) -> Optional[Alert]:
+        """Start, adopt or restart. Returns an Alert only when it is a problem
+        worth notifying about — a healthy or adopted recorder is status only."""
+        if self.gave_up:
+            return None
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.status = (f"recorder  running (pid {self.proc.pid}, "
+                               f"{(now - self.started_at) / 60:.0f} min) "
+                               f"{self.symbol} / {self.hedge} -> {self.csv}")
+                return None
+            return self._after_exit(now)
+        foreign = self._foreign_writer(now)
+        if foreign:
+            self.status = f"recorder  {foreign}"
+            return None
+        return self._spawn(now)
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            # SIGTERM, so main.py's handler flushes the partial minute
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+        self._clear_pid()
+        if self.log_fh is not None:
+            try:
+                self.log_fh.close()
+            except OSError:
+                pass
+            self.log_fh = None
+
+    # ------------------------------------------------------------- internals
+
+    def _foreign_writer(self, now: float) -> str:
+        """Reason to leave the recording to something else, if any.
+
+        Two writers appending to one CSV produce duplicate minute rows, which
+        quietly corrupts every statistic downstream — so when in doubt, do
+        not start a second one.
+        """
+        try:
+            with open(self.pid_path) as fh:
+                pid = int(fh.read().strip())
+        except (OSError, ValueError):
+            pid = 0
+        if pid and pid_is_recorder(pid):
+            return (f"already running elsewhere (pid {pid} in "
+                    f"{self.pid_path}) — not starting a second writer / "
+                    f"已有采集进程，不再启动")
+        try:
+            age_min = (now - os.path.getmtime(self.csv)) / 60.0
+        except OSError:
+            return ""
+        if age_min < self.max_age_min:
+            return (f"{self.csv} was written {age_min:.0f} min ago, so "
+                    f"something is already recording — not starting a second "
+                    f"writer / 已有进程在写数据，不再启动")
+        return ""
+
+    def _spawn(self, now: float) -> Optional[Alert]:
+        try:
+            d = os.path.dirname(self.log_path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            self.log_fh = open(self.log_path, "a", buffering=1)
+            self.proc = subprocess.Popen(
+                self.cmd, stdout=self.log_fh, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL)
+        except OSError as e:
+            self.proc = None
+            self.status = f"recorder  cannot start: {e}"
+            return Alert("recorder", CRIT, "cannot start the recorder",
+                         f"{e} / 无法启动采集进程",
+                         f"check {self.cmd[1]} is present and python can run "
+                         f"it / 检查 main.py 路径")
+        self.started_at = now
+        try:
+            rc = self.proc.wait(timeout=RECORDER_PROBE_SEC)
+        except subprocess.TimeoutExpired:
+            rc = None
+        if rc is not None:
+            self.proc = None
+            self.fails += 1
+            if self.fails >= RECORDER_MAX_FAILS:
+                return self._give_up(f"rc={rc} within "
+                                     f"{RECORDER_PROBE_SEC:g}s")
+            self.status = f"recorder  failed to start (rc={rc})"
+            return Alert(
+                "recorder", CRIT, "recorder exited immediately",
+                f"main.py --record-only exited rc={rc} within "
+                f"{RECORDER_PROBE_SEC:g}s — see {self.log_path} / "
+                f"采集进程启动即退出",
+                f"check --record {self.symbol}:{self.hedge}; run it by hand "
+                f"to see the error / 手动运行以查看报错")
+        self._write_pid()
+        self.status = (f"recorder  started (pid {self.proc.pid}) "
+                       f"{self.symbol} / {self.hedge} -> {self.csv}")
+        return None
+
+    def _after_exit(self, now: float) -> Optional[Alert]:
+        rc, up = self.proc.returncode, now - self.started_at
+        self.proc = None
+        self._clear_pid()
+        self.fails = self.fails + 1 if up < RECORDER_MIN_UPTIME else 1
+        if self.fails >= RECORDER_MAX_FAILS:
+            return self._give_up(f"rc={rc} after {up / 60:.0f} min")
+        died = Alert(
+            "recorder", WARN, "recorder exited — restarting",
+            f"main.py --record-only exited rc={rc} after {up / 60:.0f} min "
+            f"(attempt {self.fails}) / 采集进程退出，正在重启",
+            f"see {self.log_path} / 查看采集日志")
+        return self._spawn(now) or died
+
+    def _give_up(self, last: str) -> Alert:
+        """Stop retrying. A recorder that cannot start is a configuration or
+        environment problem; respawning it every tick fixes nothing."""
+        self.gave_up = True
+        self.status = f"recorder  gave up after {self.fails} failed starts"
+        return Alert(
+            "recorder", CRIT, "recorder keeps dying",
+            f"main.py --record-only failed {self.fails} times (last {last}) "
+            f"— not restarting / 采集进程反复失败，已停止重试",
+            f"see {self.log_path}, fix it, then restart monitor / "
+            f"查看采集日志后重启 monitor")
+
+    def _write_pid(self) -> None:
+        try:
+            d = os.path.dirname(self.pid_path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            with open(self.pid_path, "w") as fh:
+                fh.write(str(self.proc.pid))
+        except OSError:
+            pass                    # advisory only; never fail a cycle for it
+
+    def _clear_pid(self) -> None:
+        try:
+            os.remove(self.pid_path)
+        except OSError:
+            pass
 
 
 def run_exec(cmd: str, alerts: List[Alert], text: str) -> None:
@@ -710,7 +1023,7 @@ def read_config(path: str, opt):
     ), fees
 
 
-def cycle(opt) -> int:
+def cycle(opt, rec: Optional["Recorder"] = None) -> int:
     opt.now = time.time()
     try:
         thr, params, cfg_fees = read_config(opt.config, opt)
@@ -729,8 +1042,11 @@ def cycle(opt) -> int:
         base = summarize(load_rows(opt.csv, opt.baseline_hours, opt.min_samples,
                                    opt.now)) if opt.baseline_hours > 0 else None
     except FileNotFoundError:
-        raise SystemExit(f"monitor: {opt.csv} not found — run the bot (even "
-                         f"--record-only) first / 未找到采集数据")
+        # same condition as an empty window: data_stale CRIT, so --webhook
+        # still fires. Raising here used to skip delivery entirely — a
+        # resident --interval monitor then printed to stderr and never ntfy'd.
+        recent, long, base = Stats(), Stats(), None
+        long_rows = []
     w = Windows(recent=recent, long=long, baseline=base)
 
     trades = load_trades(opt.trades_csv, opt.hours, opt.now)
@@ -739,6 +1055,14 @@ def cycle(opt) -> int:
                   measure_midline(long) if long.ok else None) \
         if recent.ok else thr
     alerts = evaluate(w, thr, sug, params, trades, opt)
+    if rec is not None:
+        rec_alert = rec.ensure(opt.now)
+        if rec_alert is not None:
+            alerts.append(rec_alert)
+        # a recorder that started seconds ago cannot have written a row yet;
+        # paging "no data" on every first run would train you to ignore it
+        if rec.warming_up(opt.now):
+            alerts = [a for a in alerts if a.rule != "data_stale"]
     hold = holdout(long_rows, opt.fees_bps) if long.ok else None
 
     state = AlertState(opt.state, opt.cooldown_sec)
@@ -746,10 +1070,17 @@ def cycle(opt) -> int:
     if not opt.no_cooldown:
         state.save()
 
-    body = render(w, thr, sug, trades, alerts, hold, opt, params) if recent.ok else \
-        "\n".join(f"[{a.severity}] {a.rule}: {a.title}\n        {a.detail}"
-                  + (f"\n        fix: {a.action}" if a.action else "")
-                  for a in alerts)
+    rec_status = rec.status if rec is not None else None
+    if recent.ok:
+        body = render(w, thr, sug, trades, alerts, hold, opt, params,
+                      rec_status)
+    else:
+        lines = [f"[{a.severity}] {a.rule}: {a.title}\n        {a.detail}"
+                 + (f"\n        fix: {a.action}" if a.action else "")
+                 for a in alerts]
+        if rec_status:
+            lines.insert(0, rec_status)
+        body = "\n".join(lines) or "OK — no alerts / 一切正常"
     if opt.json:
         print(json.dumps({
             "ts": opt.now,
@@ -784,7 +1115,7 @@ def cycle(opt) -> int:
         head = (f"entropy-arb [{max(fresh, key=lambda a: _RANK[a.severity]).severity}] "
                 f"{len(fresh)} alert(s)")
         if opt.webhook:
-            post_webhook(opt.webhook, head + "\n" + body)
+            post_webhook(opt.webhook, head + "\n" + body, fresh)
         if opt.exec_cmd:
             run_exec(opt.exec_cmd, fresh, head + "\n" + body)
     return _EXIT[max((a.severity for a in alerts), key=lambda s: _RANK[s])] \
@@ -839,6 +1170,19 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--vol-ratio-lo", type=float, default=0.5)
     g.add_argument("--min-trades", type=int, default=5)
     g.add_argument("--fill-ratio-warn", type=float, default=0.6)
+    # optional child process
+    r = p.add_argument_group("data recorder (optional child process)")
+    r.add_argument("--record", metavar="SYMBOL:HEDGE",
+                   help="also run main.py --record-only as a child, e.g. "
+                        "--record SNDK:lighter-rh. Requires --interval: "
+                        "monitor normally only reads the CSV, and a cron run "
+                        "would start a new recorder every tick")
+    r.add_argument("--recorder-log", default="logs/recorder.log",
+                   help="where the recorder child's output goes")
+    r.add_argument("--recorder-pid", default="logs/recorder.pid",
+                   help="advisory pid file, so a restarted monitor adopts a "
+                        "recorder that is still running instead of starting "
+                        "a second writer")
     # delivery
     d = p.add_argument_group("delivery")
     d.add_argument("--interval", type=float, default=0.0,
@@ -847,7 +1191,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="per-rule re-alert cooldown")
     d.add_argument("--no-cooldown", action="store_true",
                    help="notify on every occurrence")
-    d.add_argument("--webhook", help='POST {"text": ...} (Slack/Discord/飞书)')
+    d.add_argument("--webhook",
+                   help="ntfy.sh topic URL (native Title/Priority), or "
+                        'Slack/Discord/飞书 POST {"text": ...}')
     d.add_argument("--exec", dest="exec_cmd", metavar="CMD",
                    help="shell command; report on stdin, ARB_SEVERITY / "
                         "ARB_RULE / ARB_TITLE / ARB_COUNT in the environment")
@@ -859,19 +1205,54 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     opt = build_parser().parse_args()
+    rec = None
+    if opt.record:
+        if opt.interval <= 0:
+            raise SystemExit(
+                "monitor: --record needs --interval — a resident monitor can "
+                "own the recorder, but a one-shot (cron) run would spawn a "
+                "new one every tick and several processes would append to "
+                "the same CSV / --record 必须配合 --interval 使用")
+        rec = Recorder(*parse_record(opt.record), opt)
     if opt.interval <= 0:
         sys.exit(cycle(opt))
-    while True:
-        try:
-            cycle(opt)
-        except SystemExit as e:
-            print(f"monitor: {e}", file=sys.stderr)
-        except Exception as e:                      # never die on one bad tick
-            print(f"monitor: cycle failed: {e!r}", file=sys.stderr)
-        try:
-            time.sleep(opt.interval)
-        except KeyboardInterrupt:
-            return
+
+    stopping = False
+
+    def request_stop(*_) -> None:
+        nonlocal stopping
+        stopping = True
+
+    # Python terminates on SIGTERM without unwinding, which would skip the
+    # finally below and leave an orphan recorder plus a stale pid file. SIGHUP
+    # is left alone on purpose, so `nohup` keeps meaning what it means.
+    try:
+        signal.signal(signal.SIGTERM, request_stop)
+    except (OSError, ValueError):
+        pass                                        # not the main thread
+    try:
+        while not stopping:
+            try:
+                cycle(opt, rec)
+            except SystemExit as e:
+                msg = str(e)
+                print(msg if msg.startswith("monitor:") else f"monitor: {msg}",
+                      file=sys.stderr)
+            except Exception as e:                  # never die on one bad tick
+                print(f"monitor: cycle failed: {e!r}", file=sys.stderr)
+            # slice the wait so a stop signal is noticed in about a second
+            deadline = time.time() + opt.interval
+            try:
+                while not stopping:
+                    left = deadline - time.time()
+                    if left <= 0:
+                        break
+                    time.sleep(min(1.0, left))
+            except KeyboardInterrupt:
+                break
+    finally:
+        if rec is not None:
+            rec.stop()
 
 
 if __name__ == "__main__":

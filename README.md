@@ -155,8 +155,34 @@ something has moved.
 ```bash
 python3 tools/monitor.py                        # one shot (cron/systemd)
 python3 tools/monitor.py --interval 3600        # keep running, hourly
-python3 tools/monitor.py --webhook https://...  # POST {"text": ...}
+python3 tools/monitor.py --webhook https://ntfy.sh/harukiCrypto
 ```
+
+monitor **reads** `logs/minutes.csv`; it is the bot (`--record-only` or live)
+that writes it. For the single-command case, `--record SYMBOL:HEDGE` also runs
+the recorder as a child process:
+
+```bash
+python3 tools/monitor.py --interval 3600 --record SNDK:lighter-rh \
+        --webhook https://ntfy.sh/harukiCrypto
+```
+
+That requires `--interval`: a one-shot or cron run would spawn a new recorder
+every tick, and two processes appending to one CSV duplicate minute rows.
+The child's output goes to `logs/recorder.log`, its pid to
+`logs/recorder.pid`, and it is stopped with the monitor (SIGINT or SIGTERM).
+If a recorder is already running — its pid file is live, or the CSV was
+written in the last `--max-age-min` — monitor leaves the recording alone
+rather than starting a second writer. A child that exits is restarted, and
+after `3` failed starts monitor stops retrying and says so, since a recorder
+that cannot start is a configuration problem.
+
+`--webhook` auto-detects ntfy.sh topic URLs and publishes with a title,
+priority (WARN=high, CRIT=urgent) and tags; other URLs still POST
+`{"text": ...}` for Slack / Discord / 飞书. A public ntfy.sh topic is
+unauthenticated — anyone who knows the name can subscribe or publish; lock
+it with a token (`NTFY_TOKEN`) if that matters. The report is truncated at
+4 KB, ntfy's default message cap.
 
 It exits 0 clean / 1 warnings / 2 critical, so cron can gate on it. Alerts
 carry a per-rule cooldown (`--cooldown-sec`, default 6 h) so a standing

@@ -6,3 +6,4 @@ websockets>=12.0
 python-dotenv>=1.0
 PyYAML>=6.0
 rich>=13.0
+certifi>=2024.0          # CA bundle; python.org macOS builds need this for --webhook

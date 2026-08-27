@@ -142,8 +142,31 @@ python3 main.py --symbol SNDK --hedge lighter-rh
 ```bash
 python3 tools/monitor.py                        # 跑一次（配合 cron/systemd）
 python3 tools/monitor.py --interval 3600        # 常驻，每小时检查
-python3 tools/monitor.py --webhook https://...  # POST {"text": ...}
+python3 tools/monitor.py --webhook https://ntfy.sh/harukiCrypto
 ```
+
+monitor 只**读** `logs/minutes.csv`，写这个文件的是机器人本身
+（`--record-only` 或实盘）。如果想一条命令跑起来，用
+`--record SYMBOL:HEDGE` 让 monitor 顺带把采集器作为子进程拉起：
+
+```bash
+python3 tools/monitor.py --interval 3600 --record SNDK:lighter-rh \
+        --webhook https://ntfy.sh/harukiCrypto
+```
+
+这个参数必须配合 `--interval`：一次性运行或 cron 每次都会新起一个采集器，
+两个进程往同一个 CSV 追加会产生重复的分钟行。子进程输出写到
+`logs/recorder.log`，pid 写到 `logs/recorder.pid`，并随 monitor 一起停止
+（SIGINT 或 SIGTERM）。如果已经有采集器在跑——pid 文件里的进程还活着，或
+CSV 在 `--max-age-min` 内被写过——monitor 就不会再起第二个写入者。子进程
+退出会被自动重启；连续 `3` 次启动失败后停止重试并告警，因为起不来的采集器
+是配置问题，重试解决不了。
+
+`--webhook` 会识别 ntfy.sh 的 topic URL，按 ntfy 原生格式发送标题、优先级
+（WARN=high、CRIT=urgent）和标签；其它 URL 仍 POST `{"text": ...}`，给
+Slack / Discord / 飞书用。ntfy.sh 的公开 topic 没有鉴权——知道名字的人都能
+订阅或推送；需要的话用 token（`NTFY_TOKEN`）锁上。报告超过 4 KB 会被截断
+（ntfy 默认上限）。
 
 退出码 0 正常 / 1 警告 / 2 严重，可直接被 cron 判断。每条规则带独立冷却
 （`--cooldown-sec`，默认 6 小时），持续存在的问题不会每次都轰炸；但级别从

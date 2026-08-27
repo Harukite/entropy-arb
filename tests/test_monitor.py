@@ -3,17 +3,25 @@
 Run:  python3 -m pytest tests/  (or  python3 tests/test_monitor.py)
 """
 import csv
+import io
+import json
 import math
 import os
+import subprocess
 import sys
 import tempfile
+import time
+from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import tools.monitor as monitor  # noqa: E402
 from tools.monitor import (  # noqa: E402
-    AlertState, Params, Stats, Thresholds, Windows, block_bootstrap_ci,
-    build_parser, evaluate, firings, holdout, load_rows, load_trades,
-    measure_midline, read_config, render, suggest, summarize)
+    Alert, AlertState, Params, Recorder, Stats, Thresholds, Windows,
+    block_bootstrap_ci, build_parser, cycle, evaluate, firings, holdout,
+    is_ntfy_url, load_rows, load_trades, measure_midline, ntfy_payload,
+    parse_record, pid_alive, pid_is_recorder, read_config, render, suggest,
+    summarize, truncate_utf8)
 from entropy_arb.recorder import HEADER  # noqa: E402
 
 T0 = 1_700_000_000 // 60          # some minute boundary
@@ -200,6 +208,26 @@ def test_data_stale_short_circuits_everything():
     # empty window is critical on its own and suppresses the rest
     a = ev(Stats(), None, Thresholds(5.0, 4.0, 4.0), None, o)
     assert [x.rule for x in a] == ["data_stale"]
+
+
+def test_missing_csv_is_data_stale_and_still_delivers():
+    """A resident --interval monitor used to SystemExit before --webhook ran."""
+    d = tempfile.mkdtemp()
+    cfg = os.path.join(d, "config.yaml")
+    with open(cfg, "w") as fh:
+        fh.write("thresholds:\n  midline_bps: 0\n  upper_bps: 4\n  lower_bps: 4\n")
+    o = opts(config=cfg, csv=os.path.join(d, "missing.csv"),
+             trades_csv=os.path.join(d, "no-trades.csv"),
+             state=os.path.join(d, "state.json"), no_cooldown=True,
+             webhook=None, exec_cmd=None, json=False, quiet=False)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        code = cycle(o)
+    assert code == 2
+    out = buf.getvalue()
+    assert "data_stale" in out
+    assert "missing.csv" in out
+    assert "file missing" in out
 
 
 def test_data_quality_rules():
@@ -496,6 +524,213 @@ def test_suggest_reproduces_analyze_shape():
     s = suggest(st, fees_bps=0.0)
     assert abs(s.midline_bps - 5.0) < 0.6
     assert s.upper_bps >= 1.0 and s.lower_bps >= 1.0
+
+
+def test_ntfy_url_is_detected_and_packed_natively():
+    assert is_ntfy_url("https://ntfy.sh/harukiCrypto")
+    assert is_ntfy_url("https://ntfy.sh/harukiCrypto/")
+    assert not is_ntfy_url("https://hooks.slack.com/services/xxx")
+    assert not is_ntfy_url("https://open.feishu.cn/open-apis/bot/v2/hook/xxx")
+
+    alerts = [Alert("one_sided", "CRIT", "BUY entropy never fires", "detail")]
+    dest, body, headers = ntfy_payload(
+        "https://ntfy.sh/harukiCrypto", "hello\nworld", alerts)
+    assert dest == "https://ntfy.sh/"
+    payload = json.loads(body)
+    assert payload["topic"] == "harukiCrypto"
+    assert payload["title"] == "entropy-arb [CRIT] 1 alert(s)"
+    assert payload["priority"] == 5
+    assert "rotating_light" in payload["tags"]
+    assert payload["message"] == "hello\nworld"
+    assert headers["Content-Type"].startswith("application/json")
+
+    warn = [Alert("no_signal", "WARN", "band no longer reached", "detail")]
+    _, body_w, _ = ntfy_payload("https://ntfy.sh/t", "x", warn)
+    assert json.loads(body_w)["priority"] == 4
+
+
+def test_ntfy_message_is_truncated_at_the_cap():
+    alerts = [Alert("data_stale", "WARN", "minute data has stopped", "d")]
+    _, body, _ = ntfy_payload("https://ntfy.sh/t", "x" * 8000, alerts)
+    msg = json.loads(body)["message"]
+    assert len(msg.encode()) <= 4096
+    assert msg.endswith("truncated")
+    assert truncate_utf8("ok", 100) == "ok"
+
+
+def test_ntfy_token_from_env():
+    old = os.environ.get("NTFY_TOKEN")
+    os.environ["NTFY_TOKEN"] = "secret"
+    try:
+        _, _, headers = ntfy_payload("https://ntfy.sh/t", "x", [])
+        assert headers["Authorization"] == "Bearer secret"
+    finally:
+        if old is None:
+            del os.environ["NTFY_TOKEN"]
+        else:
+            os.environ["NTFY_TOKEN"] = old
+
+
+def recorder_opts(d, **kw):
+    """opts() pointed at a scratch dir, with a usable config.yaml."""
+    cfg = os.path.join(d, "config.yaml")
+    with open(cfg, "w") as fh:
+        fh.write("thresholds:\n  midline_bps: 0\n  upper_bps: 4\n"
+                 "  lower_bps: 4\n")
+    return opts(config=cfg, csv=os.path.join(d, "minutes.csv"),
+                trades_csv=os.path.join(d, "trades.csv"),
+                state=os.path.join(d, "state.json"),
+                recorder_log=os.path.join(d, "recorder.log"),
+                recorder_pid=os.path.join(d, "recorder.pid"),
+                no_cooldown=True, webhook=None, exec_cmd=None, json=False,
+                quiet=False, **kw)
+
+
+def test_parse_record_and_pid_alive():
+    assert parse_record("SNDK:lighter-rh") == ("SNDK", "lighter-rh")
+    assert parse_record(" SNDK : tradexyz ") == ("SNDK", "tradexyz")
+    for bad in ("SNDK", "", ":lighter-rh", "SNDK:"):
+        try:
+            parse_record(bad)
+            assert False, f"{bad!r} should not parse"
+        except SystemExit as e:
+            assert "SYMBOL:HEDGE" in str(e)
+    assert pid_alive(os.getpid())
+    assert not pid_alive(2 ** 31 - 1)          # no such pid
+    # a live pid that is not a recorder must not be mistaken for one, or a
+    # recycled pid in a stale pid file would block recording forever
+    assert not pid_is_recorder(os.getpid())
+    assert not pid_is_recorder(2 ** 31 - 1)
+
+
+def test_record_requires_interval():
+    """A cron tick spawning a recorder every run would double-write the CSV."""
+    argv = sys.argv
+    sys.argv = ["monitor.py", "--record", "SNDK:lighter-rh"]
+    try:
+        monitor.main()
+        assert False, "should have exited"
+    except SystemExit as e:
+        assert "--interval" in str(e)
+    finally:
+        sys.argv = argv
+
+
+def test_recorder_adopts_a_writer_that_is_already_running():
+    """Two processes appending to one CSV silently duplicate minute rows."""
+    d = tempfile.mkdtemp()
+    o = recorder_opts(d)
+    # a live process whose command line looks like a recorder
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                              "--record-only"])
+    try:
+        with open(o.recorder_pid, "w") as fh:
+            fh.write(str(other.pid))
+        rec = Recorder("SNDK", "lighter-rh", o)
+        assert rec.ensure(time.time()) is None  # nothing worth notifying
+        assert rec.proc is None                 # and nothing spawned
+        assert "already running elsewhere" in rec.status
+    finally:
+        other.terminate()
+        other.wait(timeout=10)
+
+    # no pid file, but the CSV is being written right now -> same conclusion
+    os.remove(o.recorder_pid)
+    write_csv(o.csv, [5.0] * 3)
+    rec2 = Recorder("SNDK", "lighter-rh", o)
+    assert rec2.ensure(time.time()) is None
+    assert rec2.proc is None
+    assert "already recording" in rec2.status
+
+
+def test_a_stale_pid_file_does_not_block_recording_forever():
+    """A hard kill leaves the pid file behind; the pid may be recycled."""
+    d = tempfile.mkdtemp()
+    o = recorder_opts(d)
+    with open(o.recorder_pid, "w") as fh:
+        fh.write(str(os.getpid()))         # alive, but not a recorder
+    rec = Recorder("SNDK", "lighter-rh", o)
+    rec.cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+    probe = monitor.RECORDER_PROBE_SEC
+    monitor.RECORDER_PROBE_SEC = 0.5
+    try:
+        assert rec.ensure(time.time()) is None
+        assert rec.proc is not None        # started anyway
+        assert "started" in rec.status
+    finally:
+        monitor.RECORDER_PROBE_SEC = probe
+        rec.stop()
+
+
+def test_recorder_reports_a_child_that_exits_at_once():
+    """A wrong --hedge only shows up as a non-zero exit from main.py."""
+    d = tempfile.mkdtemp()
+    rec = Recorder("SNDK", "nope", recorder_opts(d))
+    rec.cmd = [sys.executable, "-c", "import sys; sys.exit(2)"]
+    probe = monitor.RECORDER_PROBE_SEC
+    monitor.RECORDER_PROBE_SEC = 0.5
+    try:
+        a = rec.ensure(time.time())
+    finally:
+        monitor.RECORDER_PROBE_SEC = probe
+    assert a is not None and a.severity == "CRIT"
+    assert "exited immediately" in a.title
+    assert "rc=2" in a.detail
+    assert rec.proc is None
+    assert not os.path.exists(rec.pid_path)    # never claim to be recording
+
+
+def test_recorder_gives_up_instead_of_respawning_forever():
+    """A misconfigured recorder cannot be fixed by trying again every tick."""
+    d = tempfile.mkdtemp()
+    rec = Recorder("SNDK", "nope", recorder_opts(d))
+    rec.cmd = [sys.executable, "-c", "import sys; sys.exit(2)"]
+    probe = monitor.RECORDER_PROBE_SEC
+    monitor.RECORDER_PROBE_SEC = 0.5
+    try:
+        seen = [rec.ensure(time.time()) for _ in range(monitor.RECORDER_MAX_FAILS)]
+        # the last attempt stops retrying instead of reporting the same thing
+        assert [a.title for a in seen[:-1]] == ["recorder exited immediately"] * \
+            (monitor.RECORDER_MAX_FAILS - 1)
+        assert seen[-1].title == "recorder keeps dying"
+        assert rec.gave_up
+        assert "gave up" in rec.status
+        # and further ticks are silent, not another spawn
+        assert rec.ensure(time.time()) is None
+        assert rec.proc is None
+    finally:
+        monitor.RECORDER_PROBE_SEC = probe
+
+
+def test_a_warming_up_recorder_does_not_page_about_missing_data():
+    """First run: the child has just started, so 'no data yet' is expected."""
+    d = tempfile.mkdtemp()
+    o = recorder_opts(d)
+    rec = Recorder("SNDK", "lighter-rh", o)
+    rec.cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+    probe = monitor.RECORDER_PROBE_SEC
+    monitor.RECORDER_PROBE_SEC = 0.5
+    buf = io.StringIO()
+    try:
+        with redirect_stdout(buf):
+            code = cycle(o, rec)
+        out = buf.getvalue()
+        assert rec.warming_up(time.time())
+        assert code == 0                       # data_stale was filtered out
+        assert "data_stale" not in out
+        assert "recorder  started" in out
+        assert str(rec.proc.pid) in out
+        # once it is older than the grace period the alert comes back
+        rec.started_at -= rec.grace_sec + 1
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            assert cycle(o, rec) == 2
+        assert "data_stale" in buf2.getvalue()
+    finally:
+        monitor.RECORDER_PROBE_SEC = probe
+        rec.stop()
+    assert rec.proc is None
+    assert not os.path.exists(rec.pid_path)    # cleaned up on stop()
 
 
 def test_cooldown_suppresses_then_escalates():

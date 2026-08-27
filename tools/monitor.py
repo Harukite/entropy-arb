@@ -66,6 +66,18 @@ class Alert:
     severity: str
     title: str
     detail: str
+    action: str = ""          # the concrete change to make
+
+
+@dataclass
+class Params:
+    """config.yaml knobs an alert may need to name in its remedy."""
+    take_fraction: float = 0.5
+    max_order_notional: float = 500.0
+    leg_slippage_bps: float = 50.0
+    staleness_sec: float = 10.0
+    floor_frac: float = 0.5
+    scale_bps: float = 10.0
 
 
 @dataclass
@@ -159,35 +171,57 @@ def firings(st: Stats, thr: Thresholds, fees_bps: float) -> tuple:
 def suggest(st: Stats, fees_bps: float) -> Thresholds:
     """Re-derive thresholds from this window, exactly like tools/analyze.py."""
     midline = round(st.median, 1) or 0.0
-    sell_room = sorted(x - midline - fees_bps for x in st.sell_max)
-    buy_room = sorted(x + midline - fees_bps for x in st.buy_max)
+
+    def band(rooms: List[float]) -> float:
+        p90 = pctl(sorted(rooms), 90)
+        return 1.0 if math.isnan(p90) else max(round(p90 * 2) / 2, 1.0)
+
     return Thresholds(
         midline_bps=midline,
-        upper_bps=max(round(pctl(sell_room, 90) * 2) / 2, 1.0),
-        lower_bps=max(round(pctl(buy_room, 90) * 2) / 2, 1.0),
+        upper_bps=band([x - midline - fees_bps for x in st.sell_max]),
+        lower_bps=band([x + midline - fees_bps for x in st.buy_max]),
     )
 
 
 # --------------------------------------------------------------------- rules
 
 def evaluate(recent: Stats, baseline: Optional[Stats], thr: Thresholds,
-             trades: Optional[dict], opt) -> List[Alert]:
-    """All alert rules. Pure: no IO, no clock — everything comes from args."""
+             sug: Thresholds, params: Params, trades: Optional[dict],
+             opt) -> List[Alert]:
+    """All alert rules. Pure: no IO, no clock — everything comes from args.
+
+    `sug` is the same window re-measured, so every remedy can name the number
+    to type rather than telling the reader to go and measure again.
+    """
     out: List[Alert] = []
+
+    def band_fix(zh: str) -> str:
+        # the direction comes from the data (p90 of this window), never from
+        # the rule name — saying "widen" while the number drops reads as a bug
+        return (f"re-fit the band to this window: upper_bps {thr.upper_bps:g} "
+                f"-> {sug.upper_bps:g}, lower_bps {thr.lower_bps:g} -> "
+                f"{sug.lower_bps:g} (p90) / {zh}")
 
     # --- 5. data stale: the recorder or a feed died. Checked first: every
     # other rule reads numbers that are only meaningful if data is flowing.
     age_min = (opt.now - recent.last_ts) / 60.0 if recent.ok else float("inf")
     if not recent.ok:
-        out.append(Alert("data_stale", CRIT, "no usable minute data",
-                         f"no rows in the last {opt.hours:g}h of "
-                         f"{opt.csv} — is the bot running? / 无可用数据"))
+        out.append(Alert(
+            "data_stale", CRIT, "no usable minute data",
+            f"no rows in the last {opt.hours:g}h of {opt.csv} — is the bot "
+            f"running? / 无可用数据",
+            "no parameter fixes this — check the process and both feeds in "
+            "logs/engine.log; the recorder writes a row only when BOTH books "
+            "are fresh / 先检查进程与两路行情"))
         return out
     if age_min > opt.max_age_min:
         out.append(Alert(
             "data_stale", CRIT, "minute data has stopped",
             f"newest row is {age_min:.0f} min old (limit {opt.max_age_min:g}) "
-            f"— recorder or feeds are down / 采集已停止"))
+            f"— recorder or feeds are down / 采集已停止",
+            "no parameter fixes this — restart the bot and check both ws "
+            "connections in logs/engine.log; every number below is from stale "
+            "data / 先恢复采集，下面的数字都已过期"))
 
     # --- 6. sampling quality: a flapping ws makes every other number a lie.
     if recent.missing_frac > opt.gap_frac:
@@ -195,13 +229,19 @@ def evaluate(recent: Stats, baseline: Optional[Stats], thr: Thresholds,
             "data_gaps", WARN, "gaps in recorded minutes",
             f"{recent.missing_frac * 100:.0f}% of minutes missing in the "
             f"window ({recent.n} rows over {recent.span_h:.1f}h) — a feed is "
-            f"flapping / 行情断续"))
+            f"flapping / 行情断续",
+            f"check ws stability in logs/engine.log; if a venue is genuinely "
+            f"slow, raise execution.staleness_sec ({params.staleness_sec:g}s) "
+            f"so fewer samples are discarded / 提高 staleness_sec"))
     if recent.mean_samples < opt.min_samples_mean:
         out.append(Alert(
             "data_quality", WARN, "thin per-minute sampling",
             f"{recent.mean_samples:.0f} of 60 samples/min on average "
             f"(limit {opt.min_samples_mean:g}) — books were stale much of "
-            f"the time / 采样不足"))
+            f"the time / 采样不足",
+            f"same levers as data_gaps (execution.staleness_sec "
+            f"{params.staleness_sec:g}s, feed stability) — do NOT retune "
+            f"thresholds off this window / 本窗口数据不可信，先别调阈值"))
 
     # --- 1. midline drift: the number you typed vs the number the market says
     drift = recent.median - thr.midline_bps
@@ -213,7 +253,14 @@ def evaluate(recent: Stats, baseline: Optional[Stats], thr: Thresholds,
         out.append(Alert(
             "midline_drift", sev, f"midline drifted {drift:+.2f} bps",
             f"measured median {recent.median:+.2f} vs config "
-            f"{thr.midline_bps:+.2f} ({way}) / 中枢已漂移，请更新 config.yaml"))
+            f"{thr.midline_bps:+.2f} ({way}) / 中枢已漂移，请更新 config.yaml",
+            f"set thresholds.midline_bps: {thr.midline_bps:g} -> "
+            f"{sug.midline_bps:g} — with your current band that moves the "
+            f"hurdles to SELL >= "
+            f"{Thresholds(sug.midline_bps, thr.upper_bps, thr.lower_bps).sell_hurdle:+.2f}"
+            f" / BUY >= "
+            f"{Thresholds(sug.midline_bps, thr.upper_bps, thr.lower_bps).buy_hurdle:+.2f}"
+            f" bps / 修改中枢"))
 
     # --- 2. one-sided firing: the failure mode that actually loses money —
     # a direction that never fires is a position that never unwinds.
@@ -225,13 +272,21 @@ def evaluate(recent: Stats, baseline: Optional[Stats], thr: Thresholds,
             "one_sided", CRIT, f"{dead} never fires",
             f"under current thresholds: SELL {sell_n} / BUY {buy_n} minutes "
             f"in {recent.span_h:.1f}h — inventory can only accumulate and "
-            f"will hit the position cap / 单边成交，仓位无法解开"))
+            f"will hit the position cap / 单边成交，仓位无法解开",
+            (f"the midline is the cause — fix thresholds.midline_bps: "
+             f"{thr.midline_bps:g} -> {sug.midline_bps:g} first / 先修中枢")
+            if abs(drift) >= opt.drift_warn else
+            band_fix("中枢无误，是带宽两侧不对称")))
     elif hi >= opt.min_fires and lo > 0 and hi / lo >= opt.skew_ratio:
         rich = "SELL entropy" if sell_n > buy_n else "BUY entropy"
         out.append(Alert(
             "one_sided", WARN, f"firing skewed toward {rich}",
             f"SELL {sell_n} / BUY {buy_n} minutes ({hi / lo:.1f}x) in "
-            f"{recent.span_h:.1f}h — inventory drifts one way / 触发严重失衡"))
+            f"{recent.span_h:.1f}h — inventory drifts one way / 触发严重失衡",
+            (f"fix thresholds.midline_bps: {thr.midline_bps:g} -> "
+             f"{sug.midline_bps:g} first / 先修中枢")
+            if abs(drift) >= opt.drift_warn else
+            band_fix("中枢无误，是带宽两侧不对称")))
 
     # --- 3/4. band vs current volatility
     if recent.n >= opt.min_window_rows:
@@ -240,13 +295,16 @@ def evaluate(recent: Stats, baseline: Optional[Stats], thr: Thresholds,
                 "no_signal", WARN, "band no longer reached",
                 f"SELL {sell_n} / BUY {buy_n} minutes in {recent.span_h:.1f}h "
                 f"(premium std {recent.std:.2f} bps) — the band is too wide "
-                f"for this regime / 阈值过宽，几乎不触发"))
+                f"for this regime / 阈值过宽，几乎不触发",
+                band_fix("按当前波动重算带宽")))
         elif max(sell_n, buy_n) > opt.overfire_frac * recent.n:
             side = "SELL" if sell_n > buy_n else "BUY"
             out.append(Alert(
                 "overfiring", WARN, f"{side} fires almost continuously",
                 f"SELL {sell_n} / BUY {buy_n} of {recent.n} minutes — the "
-                f"band is too tight; expect adverse selection / 阈值过窄"))
+                f"band is too tight; expect adverse selection / 阈值过窄",
+                band_fix("按当前波动重算带宽") + "; if midline_drift also "
+                "fired, fix the midline first / 若中枢也报警则先修中枢"))
 
     # --- 7. volatility regime shift vs the long baseline
     if baseline is not None and baseline.ok and baseline.std > 0.05 \
@@ -257,8 +315,11 @@ def evaluate(recent: Stats, baseline: Optional[Stats], thr: Thresholds,
                 "volatility_shift", WARN,
                 f"premium volatility {ratio:.1f}x baseline",
                 f"recent std {recent.std:.2f} bps vs {baseline.std:.2f} over "
-                f"{baseline.span_h:.0f}h — re-run tools/analyze.py, the whole "
-                f"band needs retuning / 波动率切换"))
+                f"{baseline.span_h:.0f}h — the whole band needs retuning "
+                f"/ 波动率切换",
+                f"retune all three for this regime: midline_bps "
+                f"{sug.midline_bps:g}, upper_bps {sug.upper_bps:g}, "
+                f"lower_bps {sug.lower_bps:g} / 三个参数一起重算"))
 
     # --- 8. execution quality (only when trades.csv exists)
     if trades and trades["n"] >= opt.min_trades:
@@ -268,14 +329,25 @@ def evaluate(recent: Stats, baseline: Optional[Stats], thr: Thresholds,
                 "fill_quality", WARN, "realized edge below expectation",
                 f"${fill:.2f} realized vs ${exp:.2f} expected over "
                 f"{trades['n']} executions ({fill / exp * 100:.0f}%) — "
-                f"slippage or adverse selection / 实际收益远低于预期"))
+                f"slippage or adverse selection / 实际收益远低于预期",
+                f"take smaller clips: sizing.take_fraction "
+                f"{params.take_fraction:g} -> {params.take_fraction / 2:.3g}, "
+                f"sizing.max_order_notional_usd {params.max_order_notional:g} "
+                f"-> {params.max_order_notional / 2:g}; and check "
+                f"execution.leg_slippage_bps ({params.leg_slippage_bps:g}) is "
+                f"not letting fills run past the edge / 减小单笔规模"))
         t_lo, t_hi = min(trades["sell"], trades["buy"]), \
             max(trades["sell"], trades["buy"])
         if t_hi >= opt.min_trades and (t_lo == 0 or t_hi / t_lo >= opt.skew_ratio):
             out.append(Alert(
                 "trade_skew", WARN, "executed trades are one-sided",
                 f"sell_entropy {trades['sell']} / buy_entropy {trades['buy']} "
-                f"in the window — real inventory is drifting / 实际成交单边"))
+                f"in the window — real inventory is drifting / 实际成交单边",
+                f"the signal-layer fix is the midline above; to brake "
+                f"accumulation meanwhile, lower inventory.floor_frac "
+                f"{params.floor_frac:g} -> {max(params.floor_frac / 2, 0.0):.2g}"
+                f" or raise inventory.scale_bps {params.scale_bps:g} -> "
+                f"{params.scale_bps * 2:g} / 让库存阶梯更早生效"))
     return out
 
 
@@ -306,6 +378,11 @@ def load_trades(path: str, hours: float, now: float) -> Optional[dict]:
 
 # -------------------------------------------------------------------- report
 
+SIGNAL_RULES = {"midline_drift", "one_sided", "no_signal", "overfiring",
+                "volatility_shift"}
+DATA_RULES = {"data_stale", "data_gaps", "data_quality"}
+
+
 def render(recent: Stats, thr: Thresholds, sug: Thresholds, trades,
            alerts: List[Alert], opt) -> str:
     sell_n, buy_n = firings(recent, thr, opt.fees_bps)
@@ -328,6 +405,29 @@ def render(recent: Stats, thr: Thresholds, sug: Thresholds, trades,
         L.append("\nOK — no alerts / 一切正常")
     for a in alerts:
         L.append(f"\n[{a.severity}] {a.rule}: {a.title}\n        {a.detail}")
+        if a.action:
+            L.append(f"        fix: {a.action}")
+
+    fired = {a.rule for a in alerts}
+    if fired & SIGNAL_RULES and not fired & DATA_RULES:
+        s_new, b_new = firings(recent, sug, opt.fees_bps)
+
+        def line(key: str, now_v: float, new_v: float) -> str:
+            note = (f"# was {now_v:g}" if abs(new_v - now_v) > 1e-9
+                    else "# unchanged")
+            return f"    {key + ':':<14}{new_v:<8g}{note}"
+
+        L.append("\nsuggested config.yaml / 建议改为:\n  thresholds:")
+        L.append(line("midline_bps", thr.midline_bps, sug.midline_bps))
+        L.append(line("upper_bps", thr.upper_bps, sug.upper_bps))
+        L.append(line("lower_bps", thr.lower_bps, sug.lower_bps))
+        L.append(f"  -> this window would have fired SELL {s_new} / BUY "
+                 f"{b_new} minutes (now SELL {sell_n} / BUY {buy_n}) / "
+                 f"改后本窗口的触发情况")
+    elif fired & SIGNAL_RULES:
+        L.append("\nno threshold suggestion — the data-quality alerts above "
+                 "mean this window cannot be trusted to retune on / "
+                 "本窗口数据质量有问题，不建议据此调参")
     return "\n".join(L)
 
 
@@ -399,26 +499,48 @@ def run_exec(cmd: str, alerts: List[Alert], text: str) -> None:
 
 # ----------------------------------------------------------------- one cycle
 
-def read_thresholds(path: str, opt) -> Thresholds:
-    if opt.midline is not None:
-        return Thresholds(opt.midline, opt.upper, opt.lower)
+def read_config(path: str, opt):
+    """(Thresholds, Params) from config.yaml. Missing sections fall back to
+    the same defaults entropy_arb/config.py applies, so a remedy always has a
+    real number to quote."""
     import yaml
-    with open(path) as fh:
-        raw = yaml.safe_load(fh) or {}
-    thr = raw.get("thresholds") or {}
-    missing = [k for k in ("midline_bps", "upper_bps", "lower_bps")
-               if k not in thr]
-    if missing:
-        raise SystemExit(f"monitor: {path} has no thresholds.{missing[0]} — "
-                         f"pass --midline/--upper/--lower instead")
-    return Thresholds(float(thr["midline_bps"]), float(thr["upper_bps"]),
-                      float(thr["lower_bps"]))
+    raw: dict = {}
+    try:
+        with open(path) as fh:
+            raw = yaml.safe_load(fh) or {}
+    except FileNotFoundError:
+        if opt.midline is None:
+            raise            # thresholds have nowhere else to come from
+    if opt.midline is not None:
+        thr = Thresholds(opt.midline, opt.upper, opt.lower)
+    else:
+        t = raw.get("thresholds") or {}
+        missing = [k for k in ("midline_bps", "upper_bps", "lower_bps")
+                   if k not in t]
+        if missing:
+            raise SystemExit(f"monitor: {path} has no thresholds."
+                             f"{missing[0]} — pass --midline/--upper/--lower "
+                             f"instead")
+        thr = Thresholds(float(t["midline_bps"]), float(t["upper_bps"]),
+                         float(t["lower_bps"]))
+
+    def g(section: str, key: str, default: float) -> float:
+        return float((raw.get(section) or {}).get(key, default))
+
+    return thr, Params(
+        take_fraction=g("sizing", "take_fraction", 0.5),
+        max_order_notional=g("sizing", "max_order_notional_usd", 500.0),
+        leg_slippage_bps=g("execution", "leg_slippage_bps", 50.0),
+        staleness_sec=g("execution", "staleness_sec", 10.0),
+        floor_frac=g("inventory", "floor_frac", 0.5),
+        scale_bps=g("inventory", "scale_bps", 10.0),
+    )
 
 
 def cycle(opt) -> int:
     opt.now = time.time()
     try:
-        thr = read_thresholds(opt.config, opt)
+        thr, params = read_config(opt.config, opt)
     except FileNotFoundError:
         raise SystemExit(f"monitor: config '{opt.config}' not found — copy "
                          f"config.example.yaml, or pass --midline/--upper/"
@@ -432,8 +554,8 @@ def cycle(opt) -> int:
                          f"--record-only) first / 未找到采集数据")
 
     trades = load_trades(opt.trades_csv, opt.hours, opt.now)
-    alerts = evaluate(recent, base, thr, trades, opt)
     sug = suggest(recent, opt.fees_bps) if recent.ok else thr
+    alerts = evaluate(recent, base, thr, sug, params, trades, opt)
 
     state = AlertState(opt.state, opt.cooldown_sec)
     fresh = alerts if opt.no_cooldown else state.filter(alerts, opt.now)
@@ -442,6 +564,7 @@ def cycle(opt) -> int:
 
     body = render(recent, thr, sug, trades, alerts, opt) if recent.ok else \
         "\n".join(f"[{a.severity}] {a.rule}: {a.title}\n        {a.detail}"
+                  + (f"\n        fix: {a.action}" if a.action else "")
                   for a in alerts)
     if opt.json:
         print(json.dumps({
@@ -452,7 +575,11 @@ def cycle(opt) -> int:
                         "std": recent.std, "p5": recent.p5, "p95": recent.p95},
             "config": thr.__dict__,
             "measured": sug.__dict__,
-            "firing": dict(zip(("sell", "buy"), firings(recent, thr, opt.fees_bps)))
+            "firing": dict(zip(("sell", "buy"),
+                               firings(recent, thr, opt.fees_bps)))
+            if recent.ok else {},
+            "would_fire": dict(zip(("sell", "buy"),
+                                   firings(recent, sug, opt.fees_bps)))
             if recent.ok else {},
             "trades": trades,
             "alerts": [a.__dict__ for a in alerts],

@@ -165,8 +165,36 @@ python3 tools/monitor.py --webhook https://...  # POST {"text": ...}
 本该赚钱的那次溢价往返永远不会发生。这条规则能在持仓上限被打满之前，
 直接从采集数据里把它看出来。
 
+每条告警都会告诉你**该改什么**，而不只是哪里不对。每条都带一行 `fix:`，
+直接给出要改的配置项和目标数值——数值由同一段数据算出，且引用的是**你当前
+配置里的值**（例如 `sizing.take_fraction 0.5 -> 0.25`）：
+
+```
+[CRIT] midline_drift: midline drifted +5.12 bps
+        measured median +5.12 vs config +0.00 (configured midline is TOO LOW …)
+        fix: set thresholds.midline_bps: 0 -> 5.1 — with your current band that
+             moves the hurdles to SELL >= +12.10 / BUY >= +1.90 bps
+```
+
+只要信号层规则被触发，报告末尾还会给出一段可直接粘贴的配置，以及支撑它的
+证据——同一段数据在新参数下本该是什么表现：
+
+```
+suggested config.yaml / 建议改为:
+  thresholds:
+    midline_bps:  5.1     # was 0
+    upper_bps:    7       # unchanged
+    lower_bps:    7       # unchanged
+  -> this window would have fired SELL 125 / BUY 152 minutes (now SELL 1383 / BUY 0)
+```
+
+如果同时还报了数据质量类告警，这段建议会被**主动隐藏**：一段满是缺口或采样
+不足的数据不配用来调参，此时报告会直接说明原因，而不是给出基于坏数据算出的
+数字。
+
 上表所有阈值都可以用命令行参数调整（`--drift-warn`、`--skew-ratio`、
-`--max-age-min` 等）；加 `--json` 可输出同样内容的机器可读格式。
+`--max-age-min` 等）；加 `--json` 可输出同样内容的机器可读格式，其中每条告警
+带 `action` 字段，`measured` 旁边还多一个 `would_fire`（改后触发数）。
 
 ## 配置说明
 

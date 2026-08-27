@@ -180,8 +180,37 @@ inventory can only accumulate until it hits `max_position_usd` — and the
 premium round trip that was supposed to pay for it never happens. The rule
 catches that from the recorded data before the position cap does.
 
+Every alert says what to change, not just what is wrong. Each carries a
+`fix:` line naming the key and the number to type — computed from the same
+window, so `sizing.take_fraction 0.5 -> 0.25` quotes *your* current value:
+
+```
+[CRIT] midline_drift: midline drifted +5.12 bps
+        measured median +5.12 vs config +0.00 (configured midline is TOO LOW …)
+        fix: set thresholds.midline_bps: 0 -> 5.1 — with your current band that
+             moves the hurdles to SELL >= +12.10 / BUY >= +1.90 bps
+```
+
+When a signal-layer rule fires, the report ends with a ready-to-paste block
+and the evidence for it — what the same window would have done under the new
+numbers:
+
+```
+suggested config.yaml:
+  thresholds:
+    midline_bps:  5.1     # was 0
+    upper_bps:    7       # unchanged
+    lower_bps:    7       # unchanged
+  -> this window would have fired SELL 125 / BUY 152 minutes (now SELL 1383 / BUY 0)
+```
+
+That block is **withheld** whenever a data-quality rule also fired: a window
+full of gaps or stale samples is not something to retune against, and the
+report says so instead of suggesting numbers derived from it.
+
 Every threshold above is a flag (`--drift-warn`, `--skew-ratio`,
-`--max-age-min`, …); `--json` emits the same report machine-readably.
+`--max-age-min`, …); `--json` emits the same report machine-readably, with
+each alert's `action` string and a `would_fire` count beside `measured`.
 
 ## Configuration
 

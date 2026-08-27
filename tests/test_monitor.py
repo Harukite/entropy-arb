@@ -10,8 +10,8 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from tools.monitor import (  # noqa: E402
-    AlertState, Stats, Thresholds, build_parser, evaluate, firings, load_rows,
-    load_trades, suggest, summarize)
+    AlertState, Params, Stats, Thresholds, build_parser, evaluate, firings,
+    load_rows, load_trades, render, suggest, summarize)
 from entropy_arb.recorder import HEADER  # noqa: E402
 
 T0 = 1_700_000_000 // 60          # some minute boundary
@@ -45,6 +45,12 @@ def opts(**kw):
     for k, v in kw.items():
         setattr(o, k, v)
     return o
+
+
+def ev(st, base, thr, trades, o, params=None):
+    """evaluate() with the re-measured thresholds it needs for its remedies."""
+    sug = suggest(st, o.fees_bps) if st.ok else thr
+    return evaluate(st, base, thr, sug, params or Params(), trades, o)
 
 
 def rules(alerts):
@@ -104,15 +110,15 @@ def test_midline_drift_warn_and_crit():
     st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
     o = opts(hours=0)
     o.now = (T0 + 60) * 60
-    a = evaluate(st, None, Thresholds(2.5, 4.0, 4.0), None, o)
+    a = ev(st, None, Thresholds(2.5, 4.0, 4.0), None, o)
     assert sev(a, "midline_drift") == "WARN"
     assert "TOO LOW" in next(x for x in a if x.rule == "midline_drift").detail
-    a = evaluate(st, None, Thresholds(10.0, 4.0, 4.0), None, o)
+    a = ev(st, None, Thresholds(10.0, 4.0, 4.0), None, o)
     assert sev(a, "midline_drift") == "CRIT"
     assert "TOO HIGH" in next(x for x in a if x.rule == "midline_drift").detail
     # a midline that matches the data raises nothing
     assert "midline_drift" not in rules(
-        evaluate(st, None, Thresholds(5.0, 4.0, 4.0), None, o))
+        ev(st, None, Thresholds(5.0, 4.0, 4.0), None, o))
 
 
 def test_one_sided_is_critical_when_a_direction_is_dead():
@@ -122,7 +128,7 @@ def test_one_sided_is_critical_when_a_direction_is_dead():
     st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
     o = opts(hours=0)
     o.now = (T0 + 60) * 60
-    a = evaluate(st, None, Thresholds(0.0, 1.0, 1.0), None, o)
+    a = ev(st, None, Thresholds(0.0, 1.0, 1.0), None, o)
     assert sev(a, "one_sided") == "CRIT"
     assert "BUY entropy never fires" in next(
         x for x in a if x.rule == "one_sided").title
@@ -135,7 +141,7 @@ def test_balanced_thresholds_are_quiet():
                              now=(T0 + 60) * 60))
     o = opts(hours=0)
     o.now = (T0 + 60) * 60
-    a = evaluate(st, None, Thresholds(5.0, 1.5, 1.5), None, o)
+    a = ev(st, None, Thresholds(5.0, 1.5, 1.5), None, o)
     assert rules(a) == set(), [x.title for x in a]
 
 
@@ -145,11 +151,11 @@ def test_band_too_wide_and_too_tight():
     st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
     o = opts(hours=0)
     o.now = (T0 + 60) * 60
-    assert "no_signal" in rules(evaluate(st, None, Thresholds(5.0, 50.0, 50.0),
+    assert "no_signal" in rules(ev(st, None, Thresholds(5.0, 50.0, 50.0),
                                          None, o))
     # midline 0 against a premium parked at +5: SELL clears its hurdle
     # every single minute
-    assert "overfiring" in rules(evaluate(st, None, Thresholds(0.0, 1.0, 1.0),
+    assert "overfiring" in rules(ev(st, None, Thresholds(0.0, 1.0, 1.0),
                                           None, o))
 
 
@@ -158,10 +164,10 @@ def test_data_stale_short_circuits_everything():
                                        [5.0] * 60), 0, 10, now=(T0 + 60) * 60))
     o = opts(hours=0)
     o.now = (T0 + 60 + 120) * 60          # two hours later: nothing recorded
-    a = evaluate(st, None, Thresholds(5.0, 4.0, 4.0), None, o)
+    a = ev(st, None, Thresholds(5.0, 4.0, 4.0), None, o)
     assert sev(a, "data_stale") == "CRIT"
     # empty window is critical on its own and suppresses the rest
-    a = evaluate(Stats(), None, Thresholds(5.0, 4.0, 4.0), None, o)
+    a = ev(Stats(), None, Thresholds(5.0, 4.0, 4.0), None, o)
     assert [x.rule for x in a] == ["data_stale"]
 
 
@@ -171,7 +177,7 @@ def test_data_quality_rules():
     st = summarize(load_rows(path, 0, 10, now=(T0 + 120) * 60))
     o = opts(hours=0)
     o.now = (T0 + 120) * 60
-    got = rules(evaluate(st, None, Thresholds(5.0, 4.0, 4.0), None, o))
+    got = rules(ev(st, None, Thresholds(5.0, 4.0, 4.0), None, o))
     assert "data_gaps" in got and "data_quality" in got
 
 
@@ -181,11 +187,11 @@ def test_volatility_shift_against_baseline():
                    median=5.0, mean=5.0, mean_samples=60, last_ts=o.now)
     base = Stats(n=600, std=2.0, span_h=72.0, sell_max=[], buy_max=[],
                  median=5.0, mean=5.0, mean_samples=60, last_ts=o.now)
-    a = evaluate(recent, base, Thresholds(5.0, 4.0, 4.0), None, o)
+    a = ev(recent, base, Thresholds(5.0, 4.0, 4.0), None, o)
     assert "volatility_shift" in rules(a)
     base.std = 5.5                                  # comparable regime
     assert "volatility_shift" not in rules(
-        evaluate(recent, base, Thresholds(5.0, 4.0, 4.0), None, o))
+        ev(recent, base, Thresholds(5.0, 4.0, 4.0), None, o))
 
 
 def test_fill_quality_and_trade_skew():
@@ -195,11 +201,11 @@ def test_fill_quality_and_trade_skew():
                sell_max=[9.0] * 30 + [0.0] * 30, buy_max=[2.0] * 30 + [0.0] * 30)
     thr = Thresholds(5.0, 4.0, 4.0)
     poor = {"n": 20, "sell": 10, "buy": 10, "exp": 100.0, "fill": 20.0}
-    assert "fill_quality" in rules(evaluate(st, None, thr, poor, o))
+    assert "fill_quality" in rules(ev(st, None, thr, poor, o))
     good = {"n": 20, "sell": 10, "buy": 10, "exp": 100.0, "fill": 95.0}
-    assert "fill_quality" not in rules(evaluate(st, None, thr, good, o))
+    assert "fill_quality" not in rules(ev(st, None, thr, good, o))
     skewed = {"n": 20, "sell": 20, "buy": 0, "exp": 100.0, "fill": 95.0}
-    assert "trade_skew" in rules(evaluate(st, None, thr, skewed, o))
+    assert "trade_skew" in rules(ev(st, None, thr, skewed, o))
 
 
 def test_load_trades_filters_window_and_failures():
@@ -215,6 +221,69 @@ def test_load_trades_filters_window_and_failures():
     got = load_trades(path, hours=1.0, now=now)
     assert got == {"n": 2, "sell": 1, "buy": 1, "exp": 3.0, "fill": 2.7}
     assert load_trades(path + ".missing", 1.0, now) is None
+
+
+# ------------------------------------------------------------------ remedies
+
+def test_every_alert_carries_an_action():
+    """No rule may fire without telling the reader what to change."""
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0 + (i % 7) - 3 for i in range(70)], samples=20, step=3)
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 210) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 210) * 60
+    trades = {"n": 20, "sell": 20, "buy": 0, "exp": 100.0, "fill": 10.0}
+    got = ev(st, None, Thresholds(0.0, 1.0, 1.0), trades, o)
+    assert len(got) >= 4, [a.rule for a in got]
+    for a in got:
+        assert a.action, a.rule
+
+
+def test_actions_name_the_numbers_to_type():
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0] * 60)
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 60) * 60
+    a = ev(st, None, Thresholds(0.0, 4.0, 4.0), None, o)
+    drift = next(x for x in a if x.rule == "midline_drift")
+    assert "midline_bps: 0 -> 5" in drift.action
+    # the quoted hurdles are what the engine would use after the change
+    assert "SELL >= +9.00" in drift.action and "BUY >= -1.00" in drift.action
+    # fill_quality halves the configured clip size, not a hardcoded one
+    st2 = Stats(n=60, std=3.0, span_h=1.0, median=5.0, mean=5.0,
+                mean_samples=60, last_ts=o.now, sell_max=[9.0] * 60,
+                buy_max=[2.0] * 60)
+    poor = {"n": 20, "sell": 10, "buy": 10, "exp": 100.0, "fill": 10.0}
+    fq = next(x for x in ev(st2, None, Thresholds(5.0, 4.0, 4.0), poor, o,
+                            Params(take_fraction=0.4, max_order_notional=800))
+              if x.rule == "fill_quality")
+    assert "take_fraction 0.4 -> 0.2" in fq.action
+    assert "max_order_notional_usd 800 -> 400" in fq.action
+
+
+def test_suggestion_block_is_withheld_on_untrustworthy_data():
+    o = opts(hours=0)
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    # clean data -> a signal alert gets a ready-to-paste block
+    write_csv(path, [5.0 + (i % 9) - 4 for i in range(90)])
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 90) * 60))
+    o.now = (T0 + 90) * 60
+    thr = Thresholds(0.0, 1.0, 1.0)
+    body = render(st, thr, suggest(st, 0.0), None,
+                  ev(st, None, thr, None, o), o)
+    assert "suggested config.yaml" in body
+    assert "would have fired" in body
+
+    # same signal problem, but the window is full of gaps -> no suggestion
+    write_csv(path, [5.0 + (i % 9) - 4 for i in range(90)], samples=20, step=3)
+    st2 = summarize(load_rows(path, 0, 10, now=(T0 + 270) * 60))
+    o.now = (T0 + 270) * 60
+    alerts = ev(st2, None, thr, None, o)
+    assert rules(alerts) & {"data_gaps", "data_quality"}
+    body2 = render(st2, thr, suggest(st2, 0.0), None, alerts, o)
+    assert "suggested config.yaml" not in body2
+    assert "cannot be trusted to retune on" in body2
 
 
 # ------------------------------------------------------------ suggest/cooldown

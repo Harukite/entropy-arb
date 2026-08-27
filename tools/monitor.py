@@ -46,13 +46,22 @@ _EXIT = {INFO: 0, WARN: 1, CRIT: 2}
 
 @dataclass
 class Thresholds:
+    """The three config numbers, and the two hurdles they imply.
+
+    These are the `base` of engine._eff_threshold only. The engine adds
+    _inv_add_bps() on top — the inventory ladder, which charges extra bps for
+    adding to a position past inventory.floor_frac of its cap. A replay here
+    cannot reproduce that: it would need the position history, not just the
+    books. So every firing count in this tool is an UPPER BOUND on what the
+    engine would have done, and the gap grows with how full the book is.
+    """
     midline_bps: float
     upper_bps: float
     lower_bps: float
 
     @property
     def sell_hurdle(self) -> float:
-        """Net hurdle for SELL entropy / BUY hedge (engine._eff_threshold)."""
+        """Net hurdle for SELL entropy / BUY hedge, before the ladder."""
         return self.midline_bps + self.upper_bps
 
     @property
@@ -324,16 +333,23 @@ def evaluate(w: Windows, thr: Thresholds, sug: Thresholds, params: Params,
     # fractions of a bp.
     drift = struct.median - thr.midline_bps
     ci_lo, ci_hi = struct.median_ci()
-    inside_ci = (not math.isnan(ci_lo)) and ci_lo <= thr.midline_bps <= ci_hi
+    # too few rows for an interval at all. Without it the rule is back to the
+    # single condition that measured a ~65% false alarm rate, so it must not
+    # be allowed to reach CRIT on its own.
+    no_ci = math.isnan(ci_lo)
+    inside_ci = (not no_ci) and ci_lo <= thr.midline_bps <= ci_hi
     if abs(drift) >= opt.drift_warn and not inside_ci:
-        sev = CRIT if abs(drift) >= opt.drift_crit else WARN
+        sev = CRIT if abs(drift) >= opt.drift_crit and not no_ci else WARN
         way = ("configured midline is TOO LOW — the bot over-sells entropy"
                if drift > 0 else
                "configured midline is TOO HIGH — the bot over-buys entropy")
+        ci_txt = (f"no CI: {struct.n} min is too few to bound the median, so "
+                  f"this is PROVISIONAL / 数据不足，结论暂定" if no_ci else
+                  f"95% CI {ci_lo:+.2f}..{ci_hi:+.2f}")
         out.append(Alert(
             "midline_drift", sev, f"midline drifted {drift:+.2f} bps",
             f"measured median {struct.median:+.2f} over {struct.span_h:.0f}h "
-            f"(95% CI {ci_lo:+.2f}..{ci_hi:+.2f}) vs config "
+            f"({ci_txt}) vs config "
             f"{thr.midline_bps:+.2f} ({way}) / 中枢已漂移，请更新 config.yaml",
             f"set thresholds.midline_bps: {thr.midline_bps:g} -> "
             f"{sug.midline_bps:g} — with your current band that moves the "
@@ -424,15 +440,29 @@ def evaluate(w: Windows, thr: Thresholds, sug: Thresholds, params: Params,
         t_lo, t_hi = min(trades["sell"], trades["buy"]), \
             max(trades["sell"], trades["buy"])
         if t_hi >= opt.min_trades and (t_lo == 0 or t_hi / t_lo >= opt.skew_ratio):
+            # the ladder has two knobs and which one is left depends on how it
+            # is already set — halving a floor_frac of 0 is not a remedy
+            if params.scale_bps <= 0:
+                brake = ("the inventory ladder is OFF "
+                         "(inventory.scale_bps 0) — turn it on, e.g. "
+                         "scale_bps 10 with floor_frac 0.5 / 库存阶梯未启用")
+            elif params.floor_frac > 0:
+                brake = (f"lower inventory.floor_frac {params.floor_frac:g} -> "
+                         f"{params.floor_frac / 2:.2g} so the ladder starts "
+                         f"earlier, or raise inventory.scale_bps "
+                         f"{params.scale_bps:g} -> {params.scale_bps * 2:g} / "
+                         f"让库存阶梯更早或更陡")
+            else:
+                brake = (f"inventory.floor_frac is already 0, so the ladder is "
+                         f"charging from the first unit — the only lever left "
+                         f"is inventory.scale_bps {params.scale_bps:g} -> "
+                         f"{params.scale_bps * 2:g} / 阶梯已全开，只能加陡")
             out.append(Alert(
                 "trade_skew", WARN, "executed trades are one-sided",
                 f"sell_entropy {trades['sell']} / buy_entropy {trades['buy']} "
                 f"in the window — real inventory is drifting / 实际成交单边",
                 f"the signal-layer fix is the midline above; to brake "
-                f"accumulation meanwhile, lower inventory.floor_frac "
-                f"{params.floor_frac:g} -> {max(params.floor_frac / 2, 0.0):.2g}"
-                f" or raise inventory.scale_bps {params.scale_bps:g} -> "
-                f"{params.scale_bps * 2:g} / 让库存阶梯更早生效"))
+                f"accumulation meanwhile, {brake}"))
     return out
 
 
@@ -488,7 +518,7 @@ DATA_RULES = {"data_stale", "data_gaps", "data_quality"}
 
 
 def render(w: Windows, thr: Thresholds, sug: Thresholds, trades,
-           alerts: List[Alert], hold, opt) -> str:
+           alerts: List[Alert], hold, opt, params: Optional[Params] = None) -> str:
     recent = w.recent
     struct = w.long if w.long.ok and w.long.n >= opt.min_window_rows else recent
     sell_n, buy_n = firings(struct, thr, opt.fees_bps)
@@ -501,12 +531,22 @@ def render(w: Windows, thr: Thresholds, sug: Thresholds, trades,
         L.append(f"midline   {struct.median:+.2f} over {struct.span_h:.0f}h "
                  f"({struct.n} min)   95% CI {lo:+.2f}..{hi:+.2f} "
                  f"(block bootstrap)   <- centre + one_sided judged here")
+    fee_src = "from config" if getattr(opt, "fees_from_config", False) \
+        else "--fees-bps"
     L.append(f"config    midline {thr.midline_bps:+.2f}  upper {thr.upper_bps:.2f}  "
              f"lower {thr.lower_bps:.2f}   -> hurdles SELL >= "
              f"{thr.sell_hurdle:+.2f}  BUY >= {thr.buy_hurdle:+.2f} bps "
-             f"(+{opt.fees_bps:.1f} fees)")
+             f"(+{opt.fees_bps:.1f} fees, {fee_src})")
     L.append(f"firing    SELL entropy {sell_n} min   BUY entropy {buy_n} min "
              f"(over {struct.span_h:.0f}h)")
+    # the replay cannot see position history, so it cannot charge the ladder
+    if params is not None and params.scale_bps > 0:
+        L.append(f"          ^ UPPER BOUND: hurdles exclude the inventory "
+                 f"ladder (inventory.scale_bps {params.scale_bps:g}, "
+                 f"floor_frac {params.floor_frac:g}), which charges up to "
+                 f"+{params.scale_bps:g} bps more as a position fills — the "
+                 f"engine fires no more often than this, and less once "
+                 f"inventory builds / 未含库存阶梯加价，实盘触发只会更少")
     if trades:
         L.append(f"trades    {trades['n']} exec (sell {trades['sell']} / buy "
                  f"{trades['buy']})  exp ${trades['exp']:.2f}  "
@@ -627,9 +667,9 @@ def run_exec(cmd: str, alerts: List[Alert], text: str) -> None:
 # ----------------------------------------------------------------- one cycle
 
 def read_config(path: str, opt):
-    """(Thresholds, Params) from config.yaml. Missing sections fall back to
-    the same defaults entropy_arb/config.py applies, so a remedy always has a
-    real number to quote."""
+    """(Thresholds, Params, fees_bps) from config.yaml. Missing sections fall
+    back to the same defaults entropy_arb/config.py applies, so a remedy
+    always has a real number to quote."""
     import yaml
     raw: dict = {}
     try:
@@ -654,6 +694,12 @@ def read_config(path: str, opt):
     def g(section: str, key: str, default: float) -> float:
         return float((raw.get(section) or {}).get(key, default))
 
+    # Both venues' taker fees, summed, exactly as the engine charges them.
+    # Not an option the caller has to remember: every hurdle replay is
+    # net-of-fee, and a forgotten ~1 bp on a tradexyz hedge silently moves
+    # firing counts — which is what one_sided and no_signal are read from.
+    fees = g("entropy", "taker_fee_bps", 0.0) + g("hedge", "taker_fee_bps", 0.0)
+
     return thr, Params(
         take_fraction=g("sizing", "take_fraction", 0.5),
         max_order_notional=g("sizing", "max_order_notional_usd", 500.0),
@@ -661,17 +707,20 @@ def read_config(path: str, opt):
         staleness_sec=g("execution", "staleness_sec", 10.0),
         floor_frac=g("inventory", "floor_frac", 0.5),
         scale_bps=g("inventory", "scale_bps", 10.0),
-    )
+    ), fees
 
 
 def cycle(opt) -> int:
     opt.now = time.time()
     try:
-        thr, params = read_config(opt.config, opt)
+        thr, params, cfg_fees = read_config(opt.config, opt)
     except FileNotFoundError:
         raise SystemExit(f"monitor: config '{opt.config}' not found — copy "
                          f"config.example.yaml, or pass --midline/--upper/"
                          f"--lower / 未找到配置文件")
+    if opt.fees_bps is None:
+        opt.fees_bps = cfg_fees
+        opt.fees_from_config = True
     try:
         rows = load_rows(opt.csv, opt.hours, opt.min_samples, opt.now)
         long_rows = load_rows(opt.csv, opt.midline_hours, opt.min_samples,
@@ -697,7 +746,7 @@ def cycle(opt) -> int:
     if not opt.no_cooldown:
         state.save()
 
-    body = render(w, thr, sug, trades, alerts, hold, opt) if recent.ok else \
+    body = render(w, thr, sug, trades, alerts, hold, opt, params) if recent.ok else \
         "\n".join(f"[{a.severity}] {a.rule}: {a.title}\n        {a.detail}"
                   + (f"\n        fix: {a.action}" if a.action else "")
                   for a in alerts)
@@ -761,8 +810,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="long window for the volatility comparison (0 = off)")
     p.add_argument("--min-samples", type=int, default=10,
                    help="skip minutes with fewer fresh samples")
-    p.add_argument("--fees-bps", type=float, default=0.0,
-                   help="SUM of both venues' taker fees (~1.0 with tradexyz)")
+    p.add_argument("--fees-bps", type=float, default=None,
+                   help="SUM of both venues' taker fees; default is "
+                        "entropy.taker_fee_bps + hedge.taker_fee_bps read "
+                        "from the config (~1.0 with a tradexyz hedge)")
+    p.set_defaults(fees_from_config=False)
     # thresholds override (when there is no config.yaml)
     p.add_argument("--midline", type=float, help="override config midline_bps")
     p.add_argument("--upper", type=float, default=4.0)

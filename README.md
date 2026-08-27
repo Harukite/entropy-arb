@@ -232,13 +232,26 @@ Not all of the report is equally reliable, and the tool is built around that:
   and proves nothing. The suggestion block instead fits on the first half of
   the long window and reports firings on the unseen second half — and says so
   plainly when even that fails to generalise.
+- **Fees are not yours to remember.** The hurdle replay is net-of-fee, and
+  `entropy.taker_fee_bps + hedge.taker_fee_bps` is read straight from the
+  config — the `config` line names the source. A forgotten ~1 bp on a
+  `tradexyz` hedge would move every firing count, which is what `one_sided`
+  and `no_signal` are read from. `--fees-bps` still overrides.
+- **Firing counts are an upper bound.** The engine's real hurdle is
+  `midline ± band` *plus* the inventory ladder (`_inv_add_bps`), which charges
+  up to `inventory.scale_bps` more for adding to a position past
+  `floor_frac` of its cap. Replaying books cannot reproduce that — it would
+  need the position history. So the engine fires no more often than the report
+  says, and less once inventory builds; the report labels the line accordingly
+  whenever the ladder is on.
 
 What remains optimistic, by construction: recorded edges are top-of-book, so
-real fills that walk depth are worse; `--fees-bps` is whatever you pass
-(forget it with a `tradexyz` hedge and everything is 1 bp rosy); funding is
-not modelled at all. Treat `midline` as the trustworthy output, `upper`/
-`lower` as a starting point to tune from the firing table, and the position
-caps as the thing that actually bounds your risk.
+real fills that walk depth are worse; a minute counts as "firing" if the edge
+cleared at any point in it, so `execution.premium_persist_sec` and
+`cooldown_sec` can only make the engine fire less; funding is not modelled at
+all. Treat `midline` as the trustworthy output, `upper`/`lower` as a starting
+point to tune from the firing table, and the position caps as the thing that
+actually bounds your risk.
 
 Every threshold above is a flag (`--drift-warn`, `--skew-ratio`,
 `--max-age-min`, …); `--json` emits the same report machine-readably, with

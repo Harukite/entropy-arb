@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from tools.monitor import (  # noqa: E402
     AlertState, Params, Stats, Thresholds, Windows, block_bootstrap_ci,
     build_parser, evaluate, firings, holdout, load_rows, load_trades,
-    measure_midline, render, suggest, summarize)
+    measure_midline, read_config, render, suggest, summarize)
 from entropy_arb.recorder import HEADER  # noqa: E402
 
 T0 = 1_700_000_000 // 60          # some minute boundary
@@ -44,6 +44,7 @@ def opts(**kw):
     o = build_parser().parse_args([])
     o.now = (T0 + 200) * 60          # "now" sits just past the fixtures
     o.csv = "logs/minutes.csv"
+    o.fees_bps = 0.0                 # cycle() fills this in from config.yaml
     for k, v in kw.items():
         setattr(o, k, v)
     return o
@@ -270,6 +271,23 @@ def pctl_median(v):
                                               + v[len(v) // 2]) / 2
 
 
+def test_drift_cannot_reach_crit_without_an_interval():
+    """A window too short to bound the median is exactly the regime the 65%
+    false alarm rate came from. It may warn; it may not shout CRIT."""
+    o = opts(hours=0)
+    tiny = Stats(n=8, span_h=0.13, median=9.0, mean=9.0, std=1.0,
+                 mean_samples=60, last_ts=o.now, prem=[9.0] * 8,
+                 sell_max=[9.0] * 8, buy_max=[2.0] * 8)
+    assert all(math.isnan(x) for x in tiny.median_ci())
+    # long window unusable -> struct falls back to the tiny recent one
+    a = evaluate(Windows(recent=tiny, long=Stats()), Thresholds(0.0, 4.0, 4.0),
+                 Thresholds(9.0, 4.0, 4.0), Params(), None, o)
+    drift = next(x for x in a if x.rule == "midline_drift")
+    assert drift.severity == "WARN"          # +9 bps would otherwise be CRIT
+    assert "PROVISIONAL" in drift.detail
+    assert "nan" not in drift.detail         # never print a nan interval
+
+
 def test_drift_is_suppressed_while_config_sits_inside_the_interval():
     """A gap the window is too noisy to resolve is not a drift alert."""
     import random as _r
@@ -364,6 +382,83 @@ def test_actions_name_the_numbers_to_type():
               if x.rule == "fill_quality")
     assert "take_fraction 0.4 -> 0.2" in fq.action
     assert "max_order_notional_usd 800 -> 400" in fq.action
+
+
+def test_trade_skew_remedy_is_never_a_no_op():
+    """Every branch of the ladder remedy must name a change that changes
+    something — 'floor_frac 0 -> 0' is not a fix."""
+    o = opts(hours=0)
+    st = Stats(n=60, std=3.0, span_h=1.0, median=5.0, mean=5.0,
+               mean_samples=60, last_ts=o.now, prem=[5.0] * 60,
+               sell_max=[9.0] * 60, buy_max=[2.0] * 60)
+    thr = Thresholds(5.0, 4.0, 4.0)
+    skewed = {"n": 20, "sell": 20, "buy": 0, "exp": 100.0, "fill": 95.0}
+
+    def action(params):
+        return next(x for x in ev(st, None, thr, skewed, o, params)
+                    if x.rule == "trade_skew").action
+
+    # config.example.yaml ships floor_frac: 0 — the ladder is already fully on
+    a0 = action(Params(floor_frac=0.0, scale_bps=10.0))
+    assert "floor_frac 0 -> 0" not in a0
+    assert "scale_bps 10 -> 20" in a0
+    # a positive floor can be lowered
+    a1 = action(Params(floor_frac=0.5, scale_bps=10.0))
+    assert "floor_frac 0.5 -> 0.25" in a1
+    # ladder disabled entirely -> say so rather than doubling zero
+    a2 = action(Params(floor_frac=0.0, scale_bps=0.0))
+    assert "scale_bps 0 -> 0" not in a2
+    assert "OFF" in a2
+
+
+def test_fees_default_to_the_configured_taker_fees():
+    """A forgotten ~1 bp on a tradexyz hedge moves every firing count, so the
+    fee comes from config.yaml rather than from the caller's memory."""
+    import textwrap
+    d = tempfile.mkdtemp()
+    cfg = os.path.join(d, "config.yaml")
+    with open(cfg, "w") as fh:
+        fh.write(textwrap.dedent("""
+            thresholds:
+              midline_bps: 5.0
+              upper_bps: 4.0
+              lower_bps: 4.0
+            entropy:
+              taker_fee_bps: 0.0
+            hedge:
+              taker_fee_bps: 1.0
+        """))
+    o = opts()
+    thr, params, fees = read_config(cfg, o)
+    assert thr.midline_bps == 5.0
+    assert fees == 1.0                       # summed across both venues
+    # and the parser no longer pretends zero is the answer
+    assert build_parser().parse_args([]).fees_bps is None
+
+    # that 1 bp is enough to flip a firing count sitting near the hurdle:
+    # SELL needs 9.0, so 9.4 clears it pre-fee and misses it net of fees
+    st = Stats(n=2, sell_max=[9.4, 9.4], buy_max=[-5.0, -5.0])
+    assert firings(st, thr, 0.0) == (2, 0)
+    assert firings(st, thr, fees) == (0, 0)
+
+
+def test_report_flags_firings_as_an_upper_bound():
+    """The replay cannot charge the inventory ladder, so it must not read as
+    if it were the engine's own count."""
+    o = opts(hours=0)
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0] * 60)
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
+    o.now = (T0 + 60) * 60
+    thr = Thresholds(5.0, 4.0, 4.0)
+    body = render(Windows(st, st), thr, suggest(st, 0.0), None, [], None, o,
+                  Params(floor_frac=0.0, scale_bps=10.0))
+    assert "UPPER BOUND" in body
+    assert "inventory.scale_bps 10" in body
+    # ladder off -> no caveat to make
+    body_off = render(Windows(st, st), thr, suggest(st, 0.0), None, [], None, o,
+                      Params(scale_bps=0.0))
+    assert "UPPER BOUND" not in body_off
 
 
 def test_suggestion_block_is_withheld_on_untrustworthy_data():

@@ -3,6 +3,7 @@
 Run:  python3 -m pytest tests/  (or  python3 tests/test_monitor.py)
 """
 import csv
+import math
 import os
 import sys
 import tempfile
@@ -10,8 +11,9 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from tools.monitor import (  # noqa: E402
-    AlertState, Params, Stats, Thresholds, build_parser, evaluate, firings,
-    load_rows, load_trades, render, suggest, summarize)
+    AlertState, Params, Stats, Thresholds, Windows, block_bootstrap_ci,
+    build_parser, evaluate, firings, holdout, load_rows, load_trades,
+    measure_midline, render, suggest, summarize)
 from entropy_arb.recorder import HEADER  # noqa: E402
 
 T0 = 1_700_000_000 // 60          # some minute boundary
@@ -47,10 +49,12 @@ def opts(**kw):
     return o
 
 
-def ev(st, base, thr, trades, o, params=None):
-    """evaluate() with the re-measured thresholds it needs for its remedies."""
+def ev(st, base, thr, trades, o, params=None, long=None):
+    """evaluate() over a Windows built from one short window (and, unless
+    given, the same rows standing in for the long one)."""
     sug = suggest(st, o.fees_bps) if st.ok else thr
-    return evaluate(st, base, thr, sug, params or Params(), trades, o)
+    w = Windows(recent=st, long=long if long is not None else st, baseline=base)
+    return evaluate(w, thr, sug, params or Params(), trades, o)
 
 
 def rules(alerts):
@@ -121,17 +125,43 @@ def test_midline_drift_warn_and_crit():
         ev(st, None, Thresholds(5.0, 4.0, 4.0), None, o))
 
 
-def test_one_sided_is_critical_when_a_direction_is_dead():
-    # premium parked at +5: with midline 0 only SELL can ever fire
-    path = os.path.join(tempfile.mkdtemp(), "m.csv")
-    write_csv(path, [5.0 + (i % 5) for i in range(60)])
-    st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
+def test_one_sided_is_critical_only_on_a_long_enough_window():
+    """Premium parked at +5: with midline 0 only SELL can ever fire. The
+    verdict is CRIT only once the window is long enough to mean it."""
     o = opts(hours=0)
+    thr = Thresholds(0.0, 1.0, 1.0)
+
+    short_path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(short_path, [5.0 + (i % 5) for i in range(60)])       # 1h
+    short = summarize(load_rows(short_path, 0, 10, now=(T0 + 60) * 60))
     o.now = (T0 + 60) * 60
-    a = ev(st, None, Thresholds(0.0, 1.0, 1.0), None, o)
+    a = ev(short, None, thr, None, o)
+    assert sev(a, "one_sided") == "WARN"
+    detail = next(x for x in a if x.rule == "one_sided").detail
+    assert "PROVISIONAL" in detail
+
+    long_path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(long_path, [5.0 + (i % 5) for i in range(24 * 60)])   # 24h
+    long = summarize(load_rows(long_path, 0, 10, now=(T0 + 24 * 60) * 60))
+    o.now = (T0 + 24 * 60) * 60
+    a = ev(short, None, thr, None, o, long=long)
     assert sev(a, "one_sided") == "CRIT"
     assert "BUY entropy never fires" in next(
         x for x in a if x.rule == "one_sided").title
+    assert "PROVISIONAL" not in next(
+        x for x in a if x.rule == "one_sided").detail
+
+
+def test_skew_ratio_is_not_reported_on_a_short_window():
+    """The milder ratio check is pure intraday noise below the bar."""
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0 + (i % 9) - 2 for i in range(120)])        # 2h
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 120) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 120) * 60
+    a = ev(st, None, Thresholds(3.0, 1.0, 3.0), None, o)
+    one = [x for x in a if x.rule == "one_sided"]
+    assert not one or "never fires" in one[0].title
 
 
 def test_balanced_thresholds_are_quiet():
@@ -223,6 +253,80 @@ def test_load_trades_filters_window_and_failures():
     assert load_trades(path + ".missing", 1.0, now) is None
 
 
+# ------------------------------------------------------- statistical honesty
+
+def test_bootstrap_ci_brackets_the_median_and_is_deterministic():
+    vals = [5.0 + (i % 7) - 3 for i in range(300)]
+    lo, hi = block_bootstrap_ci(vals)
+    assert lo <= pctl_median(vals) <= hi
+    assert (lo, hi) == block_bootstrap_ci(vals)      # fixed seed: no flapping
+    # a short series cannot support an interval
+    assert all(math.isnan(x) for x in block_bootstrap_ci(vals[:10]))
+
+
+def pctl_median(v):
+    v = sorted(v)
+    return v[len(v) // 2] if len(v) % 2 else (v[len(v) // 2 - 1]
+                                              + v[len(v) // 2]) / 2
+
+
+def test_drift_is_suppressed_while_config_sits_inside_the_interval():
+    """A gap the window is too noisy to resolve is not a drift alert."""
+    import random as _r
+    rng = _r.Random(11)
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [rng.gauss(5.0, 25.0) for _ in range(200)])
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 200) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 200) * 60
+    lo, hi = st.median_ci()
+    assert hi - lo > 2 * o.drift_warn, (lo, hi)   # genuinely undecidable
+
+    # a value at least drift_warn away from the median but still inside the
+    # interval — take whichever side of the (asymmetric) interval has room
+    gap = o.drift_warn + 0.1
+    inside = st.median - gap if st.median - gap >= lo else st.median + gap
+    assert lo <= inside <= hi and abs(inside - st.median) >= o.drift_warn
+    assert "midline_drift" not in rules(ev(st, None, Thresholds(inside, 4, 4),
+                                           None, o))
+    outside = hi + 10.0                           # material AND resolvable
+    assert "midline_drift" in rules(ev(st, None, Thresholds(outside, 4, 4),
+                                       None, o))
+
+
+def test_structural_rules_read_the_long_window():
+    """one_sided must judge on the long window even when the short one is
+    lopsided — that skew is what a 6h window looks like in a normal day."""
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    short = summarize(load_rows(write_csv(path, [12.0] * 40), 0, 10,
+                                now=(T0 + 40) * 60))
+    path2 = os.path.join(tempfile.mkdtemp(), "m.csv")
+    long = summarize(load_rows(write_csv(path2, [5.0 + 8.0 * (1 if i % 2 else -1)
+                                                 for i in range(400)]), 0, 10,
+                               now=(T0 + 400) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 400) * 60
+    thr = Thresholds(5.0, 1.0, 1.0)
+    # short window alone: SELL only -> would look one-sided
+    s_only, b_only = firings(short, thr, 0.0)
+    assert b_only == 0 and s_only > 0
+    # with the long window supplying the structural view, it is not
+    assert "one_sided" not in rules(ev(short, None, thr, None, o, long=long))
+
+
+def test_holdout_is_out_of_sample():
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0 + (i % 13) - 6 for i in range(260)])
+    rows = load_rows(path, 0, 10, now=(T0 + 300) * 60)
+    got = holdout(rows, fees_bps=0.0)
+    assert got is not None
+    fitted, (sell, buy), n_test = got
+    assert n_test == len(rows) - len(rows) // 2
+    # thresholds were fitted on the first half only
+    assert fitted.midline_bps == measure_midline(summarize(rows[:len(rows) // 2]))
+    assert holdout(rows[:50], 0.0) is None      # too short to split
+
+
 # ------------------------------------------------------------------ remedies
 
 def test_every_alert_carries_an_action():
@@ -270,10 +374,11 @@ def test_suggestion_block_is_withheld_on_untrustworthy_data():
     st = summarize(load_rows(path, 0, 10, now=(T0 + 90) * 60))
     o.now = (T0 + 90) * 60
     thr = Thresholds(0.0, 1.0, 1.0)
-    body = render(st, thr, suggest(st, 0.0), None,
-                  ev(st, None, thr, None, o), o)
+    body = render(Windows(st, st), thr, suggest(st, 0.0), None,
+                  ev(st, None, thr, None, o), None, o)
     assert "suggested config.yaml" in body
-    assert "would have fired" in body
+    # too few rows to hold out -> the in-sample count must say so explicitly
+    assert "in-sample only, NOT validation" in body
 
     # same signal problem, but the window is full of gaps -> no suggestion
     write_csv(path, [5.0 + (i % 9) - 4 for i in range(90)], samples=20, step=3)
@@ -281,7 +386,8 @@ def test_suggestion_block_is_withheld_on_untrustworthy_data():
     o.now = (T0 + 270) * 60
     alerts = ev(st2, None, thr, None, o)
     assert rules(alerts) & {"data_gaps", "data_quality"}
-    body2 = render(st2, thr, suggest(st2, 0.0), None, alerts, o)
+    body2 = render(Windows(st2, st2), thr, suggest(st2, 0.0), None, alerts,
+                   None, o)
     assert "suggested config.yaml" not in body2
     assert "cannot be trusted to retune on" in body2
 

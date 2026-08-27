@@ -26,6 +26,7 @@ import csv
 import json
 import math
 import os
+import random
 import subprocess
 import sys
 import time
@@ -58,6 +59,23 @@ class Thresholds:
     def buy_hurdle(self) -> float:
         """Net hurdle for BUY entropy / SELL hedge. May be negative by design."""
         return self.lower_bps - self.midline_bps
+
+
+@dataclass
+class Windows:
+    """Three windows, because the parameters live on different timescales.
+
+    long     the midline and whether round trips can complete at all —
+             structural facts that a few hours cannot separate from intraday
+             drift (measured: a 6 h window mis-fires one_sided on a KNOWN-good
+             config two thirds of the time; 24 h does not).
+    recent   band fit, data health, fill quality — these must react to the
+             current regime, so a short window is the point.
+    baseline the long volatility reference `recent` is compared against.
+    """
+    recent: Stats
+    long: Stats
+    baseline: Optional[Stats] = None
 
 
 @dataclass
@@ -94,8 +112,12 @@ class Stats:
     p95: float = float("nan")
     mean_samples: float = 0.0
     missing_frac: float = 0.0
+    prem: List[float] = field(default_factory=list)      # in time order
     sell_max: List[float] = field(default_factory=list)
     buy_max: List[float] = field(default_factory=list)
+
+    def median_ci(self):
+        return block_bootstrap_ci(self.prem)
 
     @property
     def ok(self) -> bool:
@@ -113,6 +135,34 @@ def pctl(sorted_vals: List[float], q: float) -> float:
     if lo == hi:
         return sorted_vals[int(k)]
     return sorted_vals[lo] * (hi - k) + sorted_vals[hi] * (k - lo)
+
+
+def block_bootstrap_ci(values: List[float], *, iters: int = 400,
+                       alpha: float = 0.05, seed: int = 20240607):
+    """(lo, hi) confidence interval for the median of an autocorrelated
+    series, by moving-block bootstrap.
+
+    Minute premiums are strongly autocorrelated, so the iid standard error
+    understates the uncertainty badly. Blocks of ~sqrt(n) preserve the local
+    dependence. The seed is fixed: a monitor whose alerts flip between runs on
+    the same data is worse than no monitor.
+    """
+    n = len(values)
+    if n < 30:
+        return float("nan"), float("nan")
+    block = max(5, min(int(math.sqrt(n)), n // 4))
+    rng = random.Random(seed)
+    n_blocks = math.ceil(n / block)
+    meds = []
+    for _ in range(iters):
+        sample: List[float] = []
+        for _ in range(n_blocks):
+            i = rng.randrange(0, n - block + 1)
+            sample.extend(values[i:i + block])
+        sample.sort()
+        meds.append(pctl(sample, 50))
+    meds.sort()
+    return pctl(meds, 100 * alpha / 2), pctl(meds, 100 * (1 - alpha / 2))
 
 
 def load_rows(path: str, hours: float, min_samples: int,
@@ -155,6 +205,7 @@ def summarize(rows: List[dict]) -> Stats:
     s.mean_samples = sum(r["samples"] for r in rows) / s.n
     expected = round((s.last_ts - s.first_ts) / 60.0) + 1
     s.missing_frac = max(expected - s.n, 0) / expected if expected > 0 else 0.0
+    s.prem = [r["prem"] for r in rows]
     s.sell_max = [r["sell_max"] for r in rows]
     s.buy_max = [r["buy_max"] for r in rows]
     return s
@@ -168,9 +219,18 @@ def firings(st: Stats, thr: Thresholds, fees_bps: float) -> tuple:
     return sell, buy
 
 
-def suggest(st: Stats, fees_bps: float) -> Thresholds:
-    """Re-derive thresholds from this window, exactly like tools/analyze.py."""
-    midline = round(st.median, 1) or 0.0
+def measure_midline(st: Stats) -> float:
+    return round(st.median, 1) or 0.0
+
+
+def suggest(st: Stats, fees_bps: float,
+            midline: Optional[float] = None) -> Thresholds:
+    """Thresholds from recorded data, as tools/analyze.py derives them.
+
+    `midline` is passed in when it was measured on the longer window: the
+    centre is a structural number, the band tracks the current regime.
+    """
+    midline = measure_midline(st) if midline is None else midline
 
     def band(rooms: List[float]) -> float:
         p90 = pctl(sorted(rooms), 90)
@@ -185,14 +245,27 @@ def suggest(st: Stats, fees_bps: float) -> Thresholds:
 
 # --------------------------------------------------------------------- rules
 
-def evaluate(recent: Stats, baseline: Optional[Stats], thr: Thresholds,
-             sug: Thresholds, params: Params, trades: Optional[dict],
-             opt) -> List[Alert]:
+def evaluate(w: Windows, thr: Thresholds, sug: Thresholds, params: Params,
+             trades: Optional[dict], opt) -> List[Alert]:
     """All alert rules. Pure: no IO, no clock — everything comes from args.
 
     `sug` is the same window re-measured, so every remedy can name the number
     to type rather than telling the reader to go and measure again.
     """
+    recent, baseline = w.recent, w.baseline
+    # structural rules read the long window; anything regime-sensitive reads
+    # `recent`. Falling back to `recent` keeps a short run usable, but the
+    # long window is what makes midline/one_sided trustworthy.
+    struct = w.long if w.long.ok and w.long.n >= opt.min_window_rows else recent
+    # a structural claim needs a structurally long window. Below the bar the
+    # measured skew is mostly intraday drift, so "never fires" is reported as
+    # provisional and the milder ratio check is not reported at all.
+    provisional = struct.span_h < opt.min_struct_hours
+    prov_note = (f" — PROVISIONAL: only {struct.span_h:.1f}h of data, below "
+                 f"the {opt.min_struct_hours:g}h needed to tell a wrong "
+                 f"centre from intraday drift / 数据不足，结论暂定"
+                 if provisional else "")
+
     out: List[Alert] = []
 
     def band_fix(zh: str) -> str:
@@ -243,16 +316,24 @@ def evaluate(recent: Stats, baseline: Optional[Stats], thr: Thresholds,
             f"{params.staleness_sec:g}s, feed stability) — do NOT retune "
             f"thresholds off this window / 本窗口数据不可信，先别调阈值"))
 
-    # --- 1. midline drift: the number you typed vs the number the market says
-    drift = recent.median - thr.midline_bps
-    if abs(drift) >= opt.drift_warn:
+    # --- 1. midline drift: the number you typed vs the number the market
+    # says. Two conditions, deliberately: the gap must be economically
+    # material (drift_warn) AND the configured value must sit outside the
+    # bootstrap interval. Either alone misfires — a wide interval means the
+    # window cannot tell, and a tight one on a huge window would alert on
+    # fractions of a bp.
+    drift = struct.median - thr.midline_bps
+    ci_lo, ci_hi = struct.median_ci()
+    inside_ci = (not math.isnan(ci_lo)) and ci_lo <= thr.midline_bps <= ci_hi
+    if abs(drift) >= opt.drift_warn and not inside_ci:
         sev = CRIT if abs(drift) >= opt.drift_crit else WARN
         way = ("configured midline is TOO LOW — the bot over-sells entropy"
                if drift > 0 else
                "configured midline is TOO HIGH — the bot over-buys entropy")
         out.append(Alert(
             "midline_drift", sev, f"midline drifted {drift:+.2f} bps",
-            f"measured median {recent.median:+.2f} vs config "
+            f"measured median {struct.median:+.2f} over {struct.span_h:.0f}h "
+            f"(95% CI {ci_lo:+.2f}..{ci_hi:+.2f}) vs config "
             f"{thr.midline_bps:+.2f} ({way}) / 中枢已漂移，请更新 config.yaml",
             f"set thresholds.midline_bps: {thr.midline_bps:g} -> "
             f"{sug.midline_bps:g} — with your current band that moves the "
@@ -264,44 +345,48 @@ def evaluate(recent: Stats, baseline: Optional[Stats], thr: Thresholds,
 
     # --- 2. one-sided firing: the failure mode that actually loses money —
     # a direction that never fires is a position that never unwinds.
-    sell_n, buy_n = firings(recent, thr, opt.fees_bps)
+    sell_n, buy_n = firings(struct, thr, opt.fees_bps)
     lo, hi = min(sell_n, buy_n), max(sell_n, buy_n)
     if hi >= opt.min_fires and lo == 0:
         dead = "BUY entropy" if buy_n == 0 else "SELL entropy"
         out.append(Alert(
-            "one_sided", CRIT, f"{dead} never fires",
+            "one_sided", WARN if provisional else CRIT, f"{dead} never fires",
             f"under current thresholds: SELL {sell_n} / BUY {buy_n} minutes "
-            f"in {recent.span_h:.1f}h — inventory can only accumulate and "
-            f"will hit the position cap / 单边成交，仓位无法解开",
+            f"in {struct.span_h:.1f}h — inventory can only accumulate and "
+            f"will hit the position cap / 单边成交，仓位无法解开" + prov_note,
             (f"the midline is the cause — fix thresholds.midline_bps: "
              f"{thr.midline_bps:g} -> {sug.midline_bps:g} first / 先修中枢")
             if abs(drift) >= opt.drift_warn else
             band_fix("中枢无误，是带宽两侧不对称")))
-    elif hi >= opt.min_fires and lo > 0 and hi / lo >= opt.skew_ratio:
+    elif (not provisional and hi >= opt.min_fires and lo > 0
+            and hi / lo >= opt.skew_ratio):
         rich = "SELL entropy" if sell_n > buy_n else "BUY entropy"
         out.append(Alert(
             "one_sided", WARN, f"firing skewed toward {rich}",
             f"SELL {sell_n} / BUY {buy_n} minutes ({hi / lo:.1f}x) in "
-            f"{recent.span_h:.1f}h — inventory drifts one way / 触发严重失衡",
+            f"{struct.span_h:.1f}h — inventory drifts one way / 触发严重失衡",
             (f"fix thresholds.midline_bps: {thr.midline_bps:g} -> "
              f"{sug.midline_bps:g} first / 先修中枢")
             if abs(drift) >= opt.drift_warn else
             band_fix("中枢无误，是带宽两侧不对称")))
 
-    # --- 3/4. band vs current volatility
+    # --- 3/4. band vs current volatility — judged on the short window on
+    # purpose: this is the one question that should react to the regime.
+    r_sell, r_buy = firings(recent, thr, opt.fees_bps)
     if recent.n >= opt.min_window_rows:
-        if sell_n < opt.min_fires and buy_n < opt.min_fires:
+        if r_sell < opt.min_fires and r_buy < opt.min_fires:
             out.append(Alert(
                 "no_signal", WARN, "band no longer reached",
-                f"SELL {sell_n} / BUY {buy_n} minutes in {recent.span_h:.1f}h "
-                f"(premium std {recent.std:.2f} bps) — the band is too wide "
+                f"SELL {r_sell} / BUY {r_buy} minutes in "
+                f"{recent.span_h:.1f}h (premium std {recent.std:.2f} bps) — "
+                f"the band is too wide "
                 f"for this regime / 阈值过宽，几乎不触发",
                 band_fix("按当前波动重算带宽")))
-        elif max(sell_n, buy_n) > opt.overfire_frac * recent.n:
-            side = "SELL" if sell_n > buy_n else "BUY"
+        elif max(r_sell, r_buy) > opt.overfire_frac * recent.n:
+            side = "SELL" if r_sell > r_buy else "BUY"
             out.append(Alert(
                 "overfiring", WARN, f"{side} fires almost continuously",
-                f"SELL {sell_n} / BUY {buy_n} of {recent.n} minutes — the "
+                f"SELL {r_sell} / BUY {r_buy} of {recent.n} minutes — the "
                 f"band is too tight; expect adverse selection / 阈值过窄",
                 band_fix("按当前波动重算带宽") + "; if midline_drift also "
                 "fired, fix the midline first / 若中枢也报警则先修中枢"))
@@ -378,23 +463,50 @@ def load_trades(path: str, hours: float, now: float) -> Optional[dict]:
 
 # -------------------------------------------------------------------- report
 
+def holdout(rows: List[dict], fees_bps: float, min_half: int = 60):
+    """Fit thresholds on the first half of `rows`, count firings on the
+    second. The in-sample count is not evidence: upper/lower ARE the p90 of
+    the window they are quoted for, so it is ~10% by construction. This is
+    the only number here that the procedure has not already seen.
+
+    Returns (fitted, (sell, buy), n_test) or None when the window is too short.
+    """
+    if len(rows) < 2 * min_half:
+        return None
+    cut = len(rows) // 2
+    fit = summarize(rows[:cut])
+    test = summarize(rows[cut:])
+    if not (fit.ok and test.ok):
+        return None
+    t = suggest(fit, fees_bps)
+    return t, firings(test, t, fees_bps), test.n
+
+
 SIGNAL_RULES = {"midline_drift", "one_sided", "no_signal", "overfiring",
                 "volatility_shift"}
 DATA_RULES = {"data_stale", "data_gaps", "data_quality"}
 
 
-def render(recent: Stats, thr: Thresholds, sug: Thresholds, trades,
-           alerts: List[Alert], opt) -> str:
-    sell_n, buy_n = firings(recent, thr, opt.fees_bps)
+def render(w: Windows, thr: Thresholds, sug: Thresholds, trades,
+           alerts: List[Alert], hold, opt) -> str:
+    recent = w.recent
+    struct = w.long if w.long.ok and w.long.n >= opt.min_window_rows else recent
+    sell_n, buy_n = firings(struct, thr, opt.fees_bps)
     L = [f"=== entropy-arb monitor — {recent.n} min over {recent.span_h:.1f}h "
          f"({opt.csv}) ==="]
     L.append(f"premium   median {recent.median:+.2f}  mean {recent.mean:+.2f}  "
              f"std {recent.std:.2f}  p5 {recent.p5:+.2f}  p95 {recent.p95:+.2f} bps")
+    if struct is not recent:
+        lo, hi = struct.median_ci()
+        L.append(f"midline   {struct.median:+.2f} over {struct.span_h:.0f}h "
+                 f"({struct.n} min)   95% CI {lo:+.2f}..{hi:+.2f} "
+                 f"(block bootstrap)   <- centre + one_sided judged here")
     L.append(f"config    midline {thr.midline_bps:+.2f}  upper {thr.upper_bps:.2f}  "
              f"lower {thr.lower_bps:.2f}   -> hurdles SELL >= "
              f"{thr.sell_hurdle:+.2f}  BUY >= {thr.buy_hurdle:+.2f} bps "
              f"(+{opt.fees_bps:.1f} fees)")
-    L.append(f"firing    SELL entropy {sell_n} min   BUY entropy {buy_n} min")
+    L.append(f"firing    SELL entropy {sell_n} min   BUY entropy {buy_n} min "
+             f"(over {struct.span_h:.0f}h)")
     if trades:
         L.append(f"trades    {trades['n']} exec (sell {trades['sell']} / buy "
                  f"{trades['buy']})  exp ${trades['exp']:.2f}  "
@@ -421,9 +533,24 @@ def render(recent: Stats, thr: Thresholds, sug: Thresholds, trades,
         L.append(line("midline_bps", thr.midline_bps, sug.midline_bps))
         L.append(line("upper_bps", thr.upper_bps, sug.upper_bps))
         L.append(line("lower_bps", thr.lower_bps, sug.lower_bps))
-        L.append(f"  -> this window would have fired SELL {s_new} / BUY "
-                 f"{b_new} minutes (now SELL {sell_n} / BUY {buy_n}) / "
-                 f"改后本窗口的触发情况")
+        if hold is not None:
+            _t, (hs, hb), hn = hold
+            L.append(f"  -> out-of-sample: the same procedure fitted on the "
+                     f"first half fired SELL {hs} / BUY {hb} of {hn} unseen "
+                     f"minutes / 样本外验证")
+            h_lo, h_hi = min(hs, hb), max(hs, hb)
+            if h_hi >= opt.min_fires and (h_lo == 0
+                                          or h_hi / h_lo >= opt.skew_ratio):
+                L.append("     the procedure itself does not generalise here: "
+                         "a centre fitted on one half is already lopsided on "
+                         "the next. Re-measure more often, and fit on whole "
+                         "days / 该方法在本数据上不泛化，需更频繁重测，并按整"
+                         "天为单位拟合")
+        else:
+            L.append(f"  -> in-sample only, NOT validation: SELL {s_new} / BUY "
+                     f"{b_new} (upper/lower are this window's own p90) — "
+                     f"collect more data for an out-of-sample check / "
+                     f"仅样本内，不构成验证")
     elif fired & SIGNAL_RULES:
         L.append("\nno threshold suggestion — the data-quality alerts above "
                  "mean this window cannot be trusted to retune on / "
@@ -546,23 +673,31 @@ def cycle(opt) -> int:
                          f"config.example.yaml, or pass --midline/--upper/"
                          f"--lower / 未找到配置文件")
     try:
-        recent = summarize(load_rows(opt.csv, opt.hours, opt.min_samples, opt.now))
+        rows = load_rows(opt.csv, opt.hours, opt.min_samples, opt.now)
+        long_rows = load_rows(opt.csv, opt.midline_hours, opt.min_samples,
+                              opt.now)
+        recent, long = summarize(rows), summarize(long_rows)
         base = summarize(load_rows(opt.csv, opt.baseline_hours, opt.min_samples,
                                    opt.now)) if opt.baseline_hours > 0 else None
     except FileNotFoundError:
         raise SystemExit(f"monitor: {opt.csv} not found — run the bot (even "
                          f"--record-only) first / 未找到采集数据")
+    w = Windows(recent=recent, long=long, baseline=base)
 
     trades = load_trades(opt.trades_csv, opt.hours, opt.now)
-    sug = suggest(recent, opt.fees_bps) if recent.ok else thr
-    alerts = evaluate(recent, base, thr, sug, params, trades, opt)
+    # the centre comes from the long window, the band from the recent one
+    sug = suggest(recent, opt.fees_bps,
+                  measure_midline(long) if long.ok else None) \
+        if recent.ok else thr
+    alerts = evaluate(w, thr, sug, params, trades, opt)
+    hold = holdout(long_rows, opt.fees_bps) if long.ok else None
 
     state = AlertState(opt.state, opt.cooldown_sec)
     fresh = alerts if opt.no_cooldown else state.filter(alerts, opt.now)
     if not opt.no_cooldown:
         state.save()
 
-    body = render(recent, thr, sug, trades, alerts, opt) if recent.ok else \
+    body = render(w, thr, sug, trades, alerts, hold, opt) if recent.ok else \
         "\n".join(f"[{a.severity}] {a.rule}: {a.title}\n        {a.detail}"
                   + (f"\n        fix: {a.action}" if a.action else "")
                   for a in alerts)
@@ -570,9 +705,16 @@ def cycle(opt) -> int:
         print(json.dumps({
             "ts": opt.now,
             "window_hours": opt.hours,
+            "midline_hours": opt.midline_hours,
             "minutes": recent.n,
+            "midline_minutes": long.n,
             "premium": {"median": recent.median, "mean": recent.mean,
                         "std": recent.std, "p5": recent.p5, "p95": recent.p95},
+            "midline_ci": dict(zip(("lo", "hi"), long.median_ci()))
+            if long.ok else {},
+            "holdout": {"fitted": hold[0].__dict__, "sell": hold[1][0],
+                        "buy": hold[1][1], "test_minutes": hold[2]}
+            if hold else None,
             "config": thr.__dict__,
             "measured": sug.__dict__,
             "firing": dict(zip(("sell", "buy"),
@@ -610,7 +752,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state", default="logs/monitor_state.json",
                    help="cooldown bookkeeping")
     p.add_argument("--hours", type=float, default=6.0,
-                   help="recent window to judge")
+                   help="short window: band fit, data health, fill quality")
+    p.add_argument("--midline-hours", type=float, default=24.0,
+                   help="long window for the midline and the one_sided check "
+                        "— shorter windows cannot separate a wrong centre "
+                        "from ordinary intraday drift")
     p.add_argument("--baseline-hours", type=float, default=72.0,
                    help="long window for the volatility comparison (0 = off)")
     p.add_argument("--min-samples", type=int, default=10,
@@ -629,6 +775,11 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--min-fires", type=int, default=3)
     g.add_argument("--overfire-frac", type=float, default=0.5)
     g.add_argument("--min-window-rows", type=int, default=30)
+    g.add_argument("--min-struct-hours", type=float, default=12.0,
+                   help="below this much data the one_sided verdict is "
+                        "reported as provisional (measured: a 6h window "
+                        "mis-fires it on a known-good config ~65%% of the "
+                        "time, a 24h window never)")
     g.add_argument("--max-age-min", type=float, default=10.0)
     g.add_argument("--gap-frac", type=float, default=0.2)
     g.add_argument("--min-samples-mean", type=float, default=45.0)

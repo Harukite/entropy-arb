@@ -165,8 +165,8 @@ warning becomes critical.
 
 | rule | fires when | severity |
 |---|---|---|
-| `midline_drift` | measured median vs configured `midline_bps` differs by ≥ 2 / 4 bps | WARN / CRIT |
-| `one_sided` | replaying your thresholds, one direction fires ≥ 5× the other — or never | WARN / CRIT |
+| `midline_drift` | measured median (24 h) differs by ≥ 2 / 4 bps **and** the configured value is outside the bootstrap interval | WARN / CRIT |
+| `one_sided` | replaying your thresholds over 24 h, one direction fires ≥ 5× the other — or never | WARN / CRIT |
 | `no_signal` | neither direction reaches the band any more (band too wide for the regime) | WARN |
 | `overfiring` | one direction fires in > 50% of minutes (band too tight — adverse selection) | WARN |
 | `data_stale` | newest minute row older than 10 min — recorder or feeds are down | CRIT |
@@ -207,6 +207,38 @@ suggested config.yaml:
 That block is **withheld** whenever a data-quality rule also fired: a window
 full of gaps or stale samples is not something to retune against, and the
 report says so instead of suggesting numbers derived from it.
+
+### How much to trust the numbers
+
+Not all of the report is equally reliable, and the tool is built around that:
+
+- **Two windows, two timescales.** The midline and the `one_sided` verdict
+  are measured on `--midline-hours` (default 24 h); band fit, data health and
+  fill quality on `--hours` (default 6 h). This is not cosmetic: replaying a
+  *known-correct* config over rolling windows, `one_sided` mis-fires on ~65%
+  of 6 h windows and on none of the 24 h ones. A few hours cannot separate a
+  wrong centre from ordinary intraday drift.
+- **The midline carries a confidence interval.** A moving-block bootstrap
+  (blocks of ~√n, so autocorrelation is preserved — the iid standard error
+  understates the uncertainty badly) gives a 95% interval, printed on the
+  `midline` line. `midline_drift` fires only when the configured value is both
+  materially far (`--drift-warn`) *and* outside that interval. A window that
+  cannot tell does not alert.
+- **Short windows say so.** Below `--min-struct-hours` (12 h) the `one_sided`
+  verdict is labelled `PROVISIONAL` and capped at WARN, and the milder skew
+  check is not reported at all.
+- **Validation is out-of-sample.** `upper`/`lower` *are* the p90 of the window
+  they are quoted for, so an in-sample firing count is ~10% by construction
+  and proves nothing. The suggestion block instead fits on the first half of
+  the long window and reports firings on the unseen second half — and says so
+  plainly when even that fails to generalise.
+
+What remains optimistic, by construction: recorded edges are top-of-book, so
+real fills that walk depth are worse; `--fees-bps` is whatever you pass
+(forget it with a `tradexyz` hedge and everything is 1 bp rosy); funding is
+not modelled at all. Treat `midline` as the trustworthy output, `upper`/
+`lower` as a starting point to tune from the firing table, and the position
+caps as the thing that actually bounds your risk.
 
 Every threshold above is a flag (`--drift-warn`, `--skew-ratio`,
 `--max-age-min`, …); `--json` emits the same report machine-readably, with

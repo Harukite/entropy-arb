@@ -133,10 +133,6 @@ python3 main.py --symbol SNDK --hedge lighter-rh
 约为 1.0），因此其表格与建议值可直接填入配置。`--hours 24`
 可只分析最近数据；溢价中枢会漂移，请定期重新分析并更新 `config.yaml`。
 
-这张表才是重点：**带宽本身就是「触发频率」与「每次往返收益」之间的取舍**。
-`--fees-bps` 现在默认从 `--config` 读取两个交易所的 `taker_fee_bps`，不再是
-静默的 0。数据不足 24 小时时会直接提示此时的中枢还不足以用来交易。
-
 ### 参数保鲜：`tools/monitor.py`
 
 「定期重新测量」是最容易被忽略的一步。`tools/monitor.py` 把它自动化：
@@ -256,6 +252,14 @@ suggested config.yaml / 建议改为:
 资金费根本没有建模。请把 `midline` 当作可信输出，把 `upper`/`lower` 当作起点
 并对照触发频率表自行调整，并且记住真正给风险兜底的是持仓上限。
 
+**它不替代 `tools/analyze.py`，而是指向它。** 带宽建议给的是 p90，但 p90 只是
+曲线上的一个点——**带宽本身就是「触发频率」与「每次往返收益」之间的取舍**，
+而只有 analyze.py 会把这条曲线列成表。所以告警里会直接打印查看该表的完整命令，
+并且把 `--fees-bps` 按你的配置填好（analyze.py 该参数默认为 0 且不读取配置，
+monitor 替你写上，免得这个坑一直开着）。两者各自实现同一套统计，
+`tests/test_analyze_agreement.py` 会把 analyze.py 当黑盒运行并断言其输出与
+monitor 一致，确保二者不会漂移。
+
 上表所有阈值都可以用命令行参数调整（`--drift-warn`、`--skew-ratio`、
 `--max-age-min` 等）；加 `--json` 可输出同样内容的机器可读格式，其中每条告警
 带 `action` 字段，`measured` 旁边还多一个 `would_fire`（改后触发数）。
@@ -324,8 +328,7 @@ entropy_arb/venue_lighter.py  zkLighter 适配器（主网、Robinhood 链）
 entropy_arb/engine.py    双交易所策略主循环
 entropy_arb/dashboard.py Rich 终端仪表盘
 entropy_arb/recorder.py  分钟级盘口数据采集
-entropy_arb/premium.py   两个工具共用的溢价统计
-tools/analyze.py         minutes.csv -> 触发频率表 + 阈值建议
+tools/analyze.py         minutes.csv -> 阈值建议
 tools/monitor.py         配置失效告警
 tests/                   python3 -m pytest tests/
 ```

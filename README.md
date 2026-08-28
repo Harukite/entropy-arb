@@ -145,11 +145,6 @@ suggestions translate directly into config values. `--hours 24` restricts to
 recent data; premiums drift, so re-run it regularly and update
 `config.yaml`.
 
-The table is the point: the band *is* the trade-off between how often you
-fire and what a round trip earns, and `--fees-bps` now defaults to both
-venues' `taker_fee_bps` from `--config` rather than a silent 0. Below 24 h of
-data it says outright that the midline is not yet worth trading on.
-
 ### Staying current: `tools/monitor.py`
 
 Re-measuring by hand is the step everyone skips. `tools/monitor.py` does it
@@ -285,6 +280,16 @@ all. Treat `midline` as the trustworthy output, `upper`/`lower` as a starting
 point to tune from the firing table, and the position caps as the thing that
 actually bounds your risk.
 
+**It does not replace `tools/analyze.py`, it points at it.** A band remedy
+quotes the p90, but p90 is one point on a curve — the band *is* the trade-off
+between how often you fire and what a round trip earns, and only analyze.py
+tabulates that curve. So the remedy prints the exact command to see it, with
+`--fees-bps` filled in from your config (analyze.py defaults it to 0 and
+cannot read the config, so monitor spells it out rather than leaving the
+footgun loaded). The two hold separate implementations of the same
+statistics, and `tests/test_analyze_agreement.py` runs analyze.py as a black
+box and pins its output to monitor's, so they cannot drift apart.
+
 Every threshold above is a flag (`--drift-warn`, `--skew-ratio`,
 `--max-age-min`, …); `--json` emits the same report machine-readably, with
 each alert's `action` string and a `would_fire` count beside `measured`.
@@ -357,8 +362,7 @@ entropy_arb/venue_lighter.py  zkLighter adapter (mainnet, Robinhood chain)
 entropy_arb/engine.py    the two-venue strategy loop
 entropy_arb/dashboard.py Rich terminal dashboard
 entropy_arb/recorder.py  1-minute orderbook bars
-entropy_arb/premium.py   premium statistics shared by both tools below
-tools/analyze.py         minutes.csv -> frequency table + suggested thresholds
+tools/analyze.py         minutes.csv -> suggested thresholds
 tools/monitor.py         alerts when config.yaml has gone stale
 tests/                   python3 -m pytest tests/
 ```

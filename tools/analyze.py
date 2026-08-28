@@ -18,50 +18,61 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import math
-import os
 import sys
+import time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from entropy_arb.premium import (  # noqa: E402
-    CANDIDATE_BANDS, MIDLINE_MIN_HOURS, load_rows, measure_midline, pctl,
-    rooms, suggest, summarize)
+CANDIDATES = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0]
 
 
-def config_fees(path: str) -> float:
-    """Both venues' taker fees, summed, from config.yaml.
+def pctl(sorted_vals: list, q: float) -> float:
+    """Linear-interpolated percentile of a pre-sorted list, q in [0, 100]."""
+    if not sorted_vals:
+        return float("nan")
+    k = (len(sorted_vals) - 1) * q / 100.0
+    lo = math.floor(k)
+    hi = math.ceil(k)
+    if lo == hi:
+        return sorted_vals[int(k)]
+    return sorted_vals[lo] * (hi - k) + sorted_vals[hi] * (k - lo)
 
-    Recorded edges are pre-fee and every threshold is net-of-fee, so a
-    forgotten ~1 bp on a tradexyz hedge shifts every firing count in the table
-    below. Reading it from the config the bot runs on removes the footgun; a
-    missing file just means the zero-fee default.
-    """
-    try:
-        import yaml
-        with open(path) as fh:
-            raw = yaml.safe_load(fh) or {}
-    except (OSError, ImportError):
-        return 0.0
-    return sum(float((raw.get(v) or {}).get("taker_fee_bps", 0.0))
-               for v in ("entropy", "hedge"))
+
+def load_rows(path: str, hours: float, min_samples: int) -> list:
+    cutoff = time.time() - hours * 3600 if hours > 0 else 0.0
+    rows = []
+    with open(path, newline="") as fh:
+        for r in csv.DictReader(fh):
+            try:
+                if float(r["minute_ts"]) < cutoff:
+                    continue
+                if int(r["samples"]) < min_samples:
+                    continue
+                rows.append({
+                    "ts": float(r["minute_ts"]),
+                    "prem": float(r["premium_close_bps"]),
+                    "prem_mean": float(r["premium_mean_bps"]),
+                    "sell_max": float(r["sell_edge_max_bps"]),
+                    "buy_max": float(r["buy_edge_max_bps"]),
+                })
+            except (KeyError, ValueError):
+                continue
+    return rows
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="suggest thresholds from recorded "
                                             "minute data")
     p.add_argument("--csv", default="logs/minutes.csv")
-    p.add_argument("--config", default="config.yaml",
-                   help="read both venues' taker fees from here")
     p.add_argument("--hours", type=float, default=0.0,
                    help="only use the last N hours (0 = all data)")
     p.add_argument("--min-samples", type=int, default=10,
                    help="skip minutes with fewer fresh samples than this")
-    p.add_argument("--fees-bps", type=float, default=None,
-                   help="SUM of both venues' taker fees in bps; recorded "
-                        "edges are pre-fee, so this is subtracted before "
-                        "counting firings. Default: read from --config, so "
-                        "the table matches the bot you actually run")
+    p.add_argument("--fees-bps", type=float, default=0.0,
+                   help="SUM of both venues' taker fees in bps (each crossing "
+                        "pays both legs); recorded edges are pre-fee, so this "
+                        "is subtracted before counting firings (default 0.0 — "
+                        "pass ~1.0 with a tradexyz hedge)")
     args = p.parse_args()
 
     try:
@@ -78,74 +89,61 @@ def main() -> None:
         if not rows:
             sys.exit(1)
 
-    fees = config_fees(args.config) if args.fees_bps is None else args.fees_bps
-    src = f"from {args.config}" if args.fees_bps is None else "from --fees-bps"
-    st = summarize(rows)
+    span_h = (rows[-1]["ts"] - rows[0]["ts"]) / 3600.0 + 1 / 60.0
+    prem = sorted(r["prem"] for r in rows)
+    mean = sum(prem) / len(prem)
+    var = sum((x - mean) ** 2 for x in prem) / len(prem)
+    median = pctl(prem, 50)
 
-    print(f"\n=== {args.csv}: {st.n} minutes over {st.span_h:.1f}h ===\n")
+    print(f"\n=== {args.csv}: {len(rows)} minutes over {span_h:.1f}h ===\n")
     print("premium of Entropy over hedge, minute close (bps) / "
           "Entropy 相对对冲腿的溢价:")
-    print(f"  mean {st.mean:+.2f}   std {st.std:.2f}   median {st.median:+.2f}")
-    prem = sorted(st.prem)
-    print(f"  p5 {st.p5:+.2f}   p25 {pctl(prem, 25):+.2f}   "
-          f"p75 {pctl(prem, 75):+.2f}   p95 {st.p95:+.2f}")
-    ci_lo, ci_hi = st.median_ci()
-    if not math.isnan(ci_lo):
-        print(f"  median 95% CI {ci_lo:+.2f}..{ci_hi:+.2f} (block bootstrap) "
-              f"— the midline below is only as sharp as this / 中枢的可信区间")
+    print(f"  mean {mean:+.2f}   std {math.sqrt(var):.2f}   "
+          f"median {median:+.2f}")
+    print(f"  p5 {pctl(prem, 5):+.2f}   p25 {pctl(prem, 25):+.2f}   "
+          f"p75 {pctl(prem, 75):+.2f}   p95 {pctl(prem, 95):+.2f}")
 
-    midline = measure_midline(st)
-    sell_room, buy_room = rooms(st, fees, midline)
-    sell_room.sort(reverse=True)
-    buy_room.sort(reverse=True)
+    midline = round(median, 1) or 0.0   # normalize -0.0
+    # room beyond the midline that was actually executable each minute, net
+    # of taker fees (config thresholds are net-of-fee: the engine adds fees
+    # on top, and recorded edges are pre-fee)
+    fees = args.fees_bps
+    sell_room = sorted((r["sell_max"] - midline - fees for r in rows),
+                       reverse=True)
+    buy_room = sorted((r["buy_max"] + midline - fees for r in rows),
+                      reverse=True)
 
     print(f"\nwith midline_bps = {midline:+.1f} (median) and {fees:.1f} bps "
-          f"round-trip taker fees ({src}), minutes each band would have "
-          f"fired / 各档净阈值触发的分钟数:")
+          f"round-trip taker fees, minutes each band would have fired / "
+          f"各档净阈值触发的分钟数:")
     print(f"  {'band bps':>9} | {'SELL entropy':>17} | {'BUY entropy':>17}")
     print(f"  {'':>9} | {'minutes':>8} {'per day':>8} | "
           f"{'minutes':>8} {'per day':>8}")
-    per_day = 24.0 / st.span_h if st.span_h > 0 else 0.0
-    for t in CANDIDATE_BANDS:
+    per_day = 24.0 / span_h if span_h > 0 else 0.0
+    for t in CANDIDATES:
         s_hits = sum(1 for x in sell_room if x >= t)
         b_hits = sum(1 for x in buy_room if x >= t)
         print(f"  {t:>9.1f} | {s_hits:>8} {s_hits * per_day:>8.1f} | "
               f"{b_hits:>8} {b_hits * per_day:>8.1f}")
-    print("  ^ an UPPER BOUND: this replay cannot charge the engine's "
-          "inventory ladder / 未含库存阶梯，实盘触发只会更少")
 
-    sug = suggest(st, fees, midline)
+    # default suggestion: the band that fired in ~10% of minutes (p90 of the
+    # fee-adjusted executable room), floored at 1 bps — tune from the table
+    sug_upper = max(round(pctl(sorted(sell_room), 90) * 2) / 2, 1.0)
+    sug_lower = max(round(pctl(sorted(buy_room), 90) * 2) / 2, 1.0)
     print(f"""
 suggested starting point (fires ~10% of minutes, already net of the
-{fees:.1f} bps fees; a full round trip nets >= upper+lower bps after fees) /
-建议起点（约 10% 的分钟触发；已扣除 {fees:.1f} bps 手续费，
+{fees:.1f} bps fees passed via --fees-bps; a full round trip nets
+>= upper+lower bps after fees) /
+建议起点（约 10% 的分钟触发；已扣除 --fees-bps 传入的 {fees:.1f} bps 手续费，
 一次完整往返扣费后净赚 >= upper+lower bps）:
 
 thresholds:
-  midline_bps: {sug.midline_bps}
-  upper_bps: {sug.upper_bps}
-  lower_bps: {sug.lower_bps}
+  midline_bps: {midline}
+  upper_bps: {sug_upper}
+  lower_bps: {sug_lower}
 
-Pick upper/lower from the table above rather than taking these as given — the
-band IS the trade-off between how often you fire and what each round trip
-earns. / 请对照上表自行选择带宽：带宽本身就是「触发频率」与「每次往返收益」
-之间的取舍。""")
-
-    if st.span_h < MIDLINE_MIN_HOURS:
-        print(f"""
-WARNING: {st.span_h:.1f}h of data. Rolling-window measurement on this repo's
-own data shows a midline fitted on a short window is dominated by intraday
-drift, not by sampling noise — a band derived from it is already lopsided by
-the next window. Collect {MIDLINE_MIN_HOURS:.0f}h+ before trading these. /
-警告：数据仅 {st.span_h:.1f} 小时。短窗口拟合的中枢主要反映日内漂移而非真实
-中枢，据此设定的带宽在下一个窗口就会失衡。建议采集满 {MIDLINE_MIN_HOURS:.0f}
-小时以上再使用。""")
-
-    print("""
-Then keep them current automatically:
-    python3 tools/monitor.py --interval 3600
-which replays THESE thresholds against new data and alerts when they stop
-fitting. / 之后用 monitor.py 定时回放这组阈值，失效时自动告警。
+Re-run with --hours to focus on recent regimes; premiums drift, so refresh
+these numbers regularly. / 溢价中枢会漂移，请定期重新分析并更新配置。
 """)
 
 

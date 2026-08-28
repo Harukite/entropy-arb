@@ -185,9 +185,13 @@ it with a token (`NTFY_TOKEN`) if that matters. The report is truncated at
 4 KB, ntfy's default message cap.
 
 It exits 0 clean / 1 warnings / 2 critical, so cron can gate on it. Alerts
-carry a per-rule cooldown (`--cooldown-sec`, default 6 h) so a standing
-condition does not notify every tick, and escalate immediately when a
-warning becomes critical.
+carry a per-rule cooldown so a standing condition does not notify every tick,
+and escalate immediately when a warning becomes critical. CRIT repeats on its
+own, shorter timer (`--crit-cooldown-sec`, default 30 min) — a stopped engine
+should keep saying so, while a band that no longer fits can wait out
+`--cooldown-sec` (6 h). A rule that clears is only forgotten once its cooldown
+has passed with the condition absent, so a value flapping across a threshold
+stays quiet instead of paging on every reappearance.
 
 | rule | fires when | severity |
 |---|---|---|

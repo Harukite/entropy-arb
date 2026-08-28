@@ -285,6 +285,21 @@ def test_load_trades_filters_window_and_failures():
     assert load_trades(path + ".missing", 1.0, now) is None
 
 
+def test_recorder_reads_csv_after_cycle_resolves_it():
+    """main() builds the Recorder before the first cycle, and --csv only
+    becomes a real path inside cycle() (from the config's recorder.csv).
+    Caching it at construction left the recorder holding None."""
+    from tools.monitor import Recorder
+    o = build_parser().parse_args([])
+    assert o.csv is None
+    rec = Recorder("SNDK", "lighter-rh", o)
+    assert rec.csv is None
+    assert rec._foreign_writer(1e9) == ""        # must not raise on None
+    o.csv = "logs/minutes.csv"                   # what cycle() does
+    assert rec.csv == "logs/minutes.csv"
+    assert f"-> {o.csv}" not in rec.status or rec.csv in rec.status
+
+
 # ---------------------------------------------------- engine stopped trading
 
 def _traded_before(now, last_ago_min, in_window=0):
@@ -809,22 +824,79 @@ def test_a_warming_up_recorder_does_not_page_about_missing_data():
     assert not os.path.exists(rec.pid_path)    # cleaned up on stop()
 
 
+def _alert(rule, severity):
+    return [type("A", (), {"rule": rule, "severity": severity})()]
+
+
 def test_cooldown_suppresses_then_escalates():
     path = os.path.join(tempfile.mkdtemp(), "state.json")
-    a_warn = [type("A", (), {"rule": "midline_drift", "severity": "WARN"})()]
+    a_warn = _alert("midline_drift", "WARN")
     st = AlertState(path, cooldown_sec=3600)
     assert len(st.filter(a_warn, 1000.0)) == 1
     st.save()
     st = AlertState(path, cooldown_sec=3600)
     assert st.filter(a_warn, 1600.0) == []            # inside the cooldown
-    a_crit = [type("A", (), {"rule": "midline_drift", "severity": "CRIT"})()]
-    assert len(st.filter(a_crit, 1700.0)) == 1        # escalation always fires
-    st.save()
-    # condition clears -> state forgets it -> next occurrence alerts again
+    assert len(st.filter(_alert("midline_drift", "CRIT"), 1700.0)) == 1
+    st.save()                                         # escalation always fires
+    # a long enough absence makes the next occurrence new again
     st = AlertState(path, cooldown_sec=3600)
     assert st.filter([], 1800.0) == []
+    assert st.filter([], 1800.0 + 3601) == []
     st.save()
-    assert len(AlertState(path, 3600).filter(a_warn, 1900.0)) == 1
+    assert len(AlertState(path, 3600).filter(a_warn, 1800.0 + 3602)) == 1
+
+
+def test_a_flapping_condition_does_not_re_page():
+    """Anything measured against a threshold crosses it repeatedly. Forgetting
+    a rule the moment it clears made every reappearance look new."""
+    path = os.path.join(tempfile.mkdtemp(), "state.json")
+    a = _alert("one_sided", "WARN")
+    sent = 0
+    for i in range(8):                                # hourly ticks, on/off
+        st = AlertState(path, cooldown_sec=6 * 3600)
+        sent += len(st.filter(a if i % 2 == 0 else [], 1000.0 + i * 3600))
+        st.save()
+    # once at t=0 and once at t=6h, i.e. the cooldown honoured — not one per
+    # reappearance, which is what four of these ticks used to produce
+    assert sent == 2, f"{sent} alerts in 8h under a 6h cooldown"
+
+
+def test_a_lull_does_not_arm_an_instant_expiry():
+    """A rule present again must forget the earlier lull, or the next lull
+    expires it immediately and the flapping is back."""
+    path = os.path.join(tempfile.mkdtemp(), "state.json")
+    a = _alert("one_sided", "WARN")
+    st = AlertState(path, cooldown_sec=3600)
+    st.filter(a, 0.0)                                 # alerted
+    st.filter([], 100.0)                              # brief lull
+    st.filter(a, 200.0)                               # back, still cooling
+    assert "cleared" not in st.state["one_sided"]
+    st.filter([], 300.0)                              # lull again
+    assert st.state["one_sided"]["cleared"] == 300.0  # timed from now, not 100
+    st.save()
+    assert AlertState(path, 3600).filter(a, 400.0) == []
+
+
+def test_crit_repeats_sooner_than_warn():
+    """A stopped engine should keep saying so; a band that no longer fits can
+    wait. One timer for both made the worst news the quietest."""
+    path = os.path.join(tempfile.mkdtemp(), "state.json")
+    crit, warn = _alert("not_trading", "CRIT"), _alert("no_signal", "WARN")
+    st = AlertState(path, cooldown_sec=6 * 3600, crit_cooldown_sec=1800)
+    assert len(st.filter(crit + warn, 1000.0)) == 2
+    st.save()
+    # 40 min later: the CRIT repeats, the WARN stays quiet
+    st = AlertState(path, cooldown_sec=6 * 3600, crit_cooldown_sec=1800)
+    again = st.filter(crit + warn, 1000.0 + 2400)
+    assert [a.rule for a in again] == ["not_trading"]
+
+
+def test_corrupt_state_file_is_not_fatal():
+    path = os.path.join(tempfile.mkdtemp(), "state.json")
+    with open(path, "w") as fh:
+        fh.write('{"one_sided": "not-a-dict", "x": 3}')
+    st = AlertState(path, cooldown_sec=3600)
+    assert st.filter(_alert("one_sided", "WARN"), 1000.0)     # still alerts
 
 
 if __name__ == "__main__":

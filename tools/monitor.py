@@ -38,7 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
@@ -662,29 +662,67 @@ def render(w: Windows, thr: Thresholds, sug: Thresholds, trades,
 
 class AlertState:
     """Per-rule cooldown so a persistent condition does not spam every tick.
-    Re-alerts when the cooldown lapses or the severity escalates."""
 
-    def __init__(self, path: str, cooldown_sec: float) -> None:
+    Two things a single timer got wrong:
+
+    CRIT and WARN are not the same news. A band that no longer fits can wait
+    six hours; an engine that has stopped trading should keep saying so, or
+    the most serious alert becomes the one least repeated.
+
+    A condition that clears is not necessarily over. Anything measured
+    against a threshold flaps across it — a skew ratio hovering at 5.0x
+    alerted, cleared, and alerted again every other tick, because a cleared
+    rule was forgotten immediately and its next appearance looked new. A rule
+    is now only forgotten once its own cooldown has passed with the condition
+    absent, so flapping is quiet while a genuine recurrence still pages.
+    """
+
+    def __init__(self, path: str, cooldown_sec: float,
+                 crit_cooldown_sec: Optional[float] = None) -> None:
         self.path = path
         self.cooldown = cooldown_sec
+        self.crit_cooldown = (cooldown_sec if crit_cooldown_sec is None
+                              else crit_cooldown_sec)
         self.state: Dict[str, dict] = {}
         try:
             with open(path) as fh:
-                self.state = json.load(fh)
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                self.state = {k: v for k, v in loaded.items()
+                              if isinstance(v, dict)}
         except (OSError, ValueError):
             pass
+
+    def _cooldown_for(self, severity: str) -> float:
+        return self.crit_cooldown if severity == CRIT else self.cooldown
 
     def filter(self, alerts: List[Alert], now: float) -> List[Alert]:
         fresh = []
         for a in alerts:
             prev = self.state.get(a.rule)
-            if prev is None or now - prev.get("ts", 0) >= self.cooldown \
-                    or _RANK[a.severity] > _RANK.get(prev.get("sev", INFO), 0):
+            escalated = prev is not None and \
+                _RANK[a.severity] > _RANK.get(prev.get("sev", INFO), 0)
+            due = prev is None or escalated or \
+                now - prev.get("ts", 0) >= self._cooldown_for(a.severity)
+            if due:
                 fresh.append(a)
                 self.state[a.rule] = {"ts": now, "sev": a.severity}
+            else:
+                # still true: keep the notified-at timestamp, but drop any
+                # pending expiry left by an earlier lull — a stale `cleared`
+                # would let the NEXT lull expire the rule instantly and put
+                # the flapping back
+                self.state[a.rule] = {"ts": prev.get("ts", now),
+                                      "sev": a.severity}
         live = {a.rule for a in alerts}
-        for rule in [r for r in self.state if r not in live]:
-            del self.state[rule]          # cleared: next occurrence alerts again
+        for rule, prev in list(self.state.items()):
+            if rule in live:
+                continue
+            gone = prev.get("cleared")
+            if gone is None:
+                self.state[rule] = {**prev, "cleared": now}
+            elif now - gone >= self._cooldown_for(prev.get("sev", WARN)):
+                del self.state[rule]      # quiet long enough to count as new
         return fresh
 
     def save(self) -> None:
@@ -846,7 +884,10 @@ class Recorder:
 
     def __init__(self, symbol: str, hedge: str, opt) -> None:
         self.symbol, self.hedge = symbol, hedge
-        self.csv = opt.csv
+        # main() builds this before the first cycle, and --csv only resolves
+        # to the config's recorder.csv inside cycle(). Read it late, or a
+        # default --csv leaves this holding None.
+        self.opt = opt
         self.log_path = opt.recorder_log
         self.pid_path = opt.recorder_pid
         self.max_age_min = opt.max_age_min
@@ -861,6 +902,10 @@ class Recorder:
         self.fails = 0
         self.gave_up = False
         self.status = "recorder  not started"
+
+    @property
+    def csv(self) -> Optional[str]:
+        return self.opt.csv
 
     def warming_up(self, now: float) -> bool:
         """True while our child is too young to have recorded anything."""
@@ -920,6 +965,8 @@ class Recorder:
             return (f"already running elsewhere (pid {pid} in "
                     f"{self.pid_path}) — not starting a second writer / "
                     f"已有采集进程，不再启动")
+        if self.csv is None:
+            return ""           # nothing resolved yet: cycle() sets it first
         try:
             age_min = (now - os.path.getmtime(self.csv)) / 60.0
         except OSError:
@@ -1124,7 +1171,7 @@ def cycle(opt, rec: Optional["Recorder"] = None) -> int:
             alerts = [a for a in alerts if a.rule != "data_stale"]
     hold = holdout(long_rows, opt.fees_bps) if long.ok else None
 
-    state = AlertState(opt.state, opt.cooldown_sec)
+    state = AlertState(opt.state, opt.cooldown_sec, opt.crit_cooldown_sec)
     fresh = alerts if opt.no_cooldown else state.filter(alerts, opt.now)
     if not opt.no_cooldown:
         state.save()
@@ -1252,7 +1299,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--interval", type=float, default=0.0,
                    help="seconds between checks (0 = run once and exit)")
     d.add_argument("--cooldown-sec", type=float, default=6 * 3600,
-                   help="per-rule re-alert cooldown")
+                   help="per-rule re-alert cooldown for warnings")
+    d.add_argument("--crit-cooldown-sec", type=float, default=1800,
+                   help="re-alert cooldown for CRIT rules — a stopped engine "
+                        "should keep saying so, not go quiet for hours")
     d.add_argument("--no-cooldown", action="store_true",
                    help="notify on every occurrence")
     d.add_argument("--webhook",

@@ -87,3 +87,98 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print(f"{name:40s} OK")
+
+
+def test_prune_drops_only_rows_past_the_retention_window():
+    e_book, h_book = OrderBook(), OrderBook()
+    path = os.path.join(tempfile.mkdtemp(), "minutes.csv")
+    set_book(e_book, 100.09, 100.11)
+    set_book(h_book, 99.99, 100.01)
+    now = 1_700_000_000.0
+    rec = MinuteRecorder(path, e_book, h_book, staleness_sec=1e9,
+                         retain_hours=48.0)
+    # one row per minute across four days
+    for m in range(0, 96 * 60, 30):
+        rec.sample(now - (96 * 60 - m) * 60)
+    rec.close()
+    before = len(list(csv.DictReader(open(path))))
+
+    rec = MinuteRecorder(path, e_book, h_book, staleness_sec=1e9,
+                         retain_hours=48.0)
+    dropped = rec.prune(now=now)
+    rec.close()
+    rows = list(csv.DictReader(open(path)))
+    assert dropped > 0 and len(rows) == before - dropped
+    cutoff = now - 48 * 3600
+    assert all(float(r["minute_ts"]) >= cutoff for r in rows)
+    assert [*rows[0]] == HEADER            # header survives the rewrite
+
+
+def test_prune_keeps_writing_to_the_same_file_afterwards():
+    """The recorder reopens its own handle: rows written after a prune must
+    land in the file readers see, not in a replaced inode."""
+    e_book, h_book = OrderBook(), OrderBook()
+    path = os.path.join(tempfile.mkdtemp(), "minutes.csv")
+    set_book(e_book, 100.09, 100.11)
+    set_book(h_book, 99.99, 100.01)
+    now = 1_700_000_000.0
+    rec = MinuteRecorder(path, e_book, h_book, staleness_sec=1e9,
+                         retain_hours=48.0)
+    for m in range(0, 96 * 60, 30):
+        rec.sample(now - (96 * 60 - m) * 60)
+    rec._flush_agg()
+    assert rec.prune(now=now) > 0
+    rec.sample(now)                        # new minute after the rewrite
+    rec.close()
+    rows = list(csv.DictReader(open(path)))
+    assert float(rows[-1]["minute_ts"]) == int(now // 60) * 60
+
+
+def test_prune_is_disabled_by_zero_and_leaves_foreign_files_alone():
+    e_book, h_book = OrderBook(), OrderBook()
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "minutes.csv")
+    now = 1_700_000_000.0
+    set_book(e_book, 100.09, 100.11)
+    set_book(h_book, 99.99, 100.01)
+    rec = MinuteRecorder(path, e_book, h_book, staleness_sec=1e9,
+                         retain_hours=0.0)
+    rec.sample(now - 999 * 3600)
+    rec.close()
+    rec = MinuteRecorder(path, e_book, h_book, staleness_sec=1e9,
+                         retain_hours=0.0)
+    assert rec.prune(now=now) == 0         # 0 = keep everything
+    assert len(list(csv.DictReader(open(path)))) == 1
+
+    other = os.path.join(d, "someone_elses.csv")
+    with open(other, "w") as fh:
+        fh.write("a,b\n1,2\n")
+    rec = MinuteRecorder(other, e_book, h_book, staleness_sec=1e9,
+                         retain_hours=1.0)
+    assert rec.prune(now=now) == 0         # wrong header: not ours to rewrite
+    rec.close()
+    assert open(other).read() == "a,b\n1,2\n"
+
+
+def test_prune_runs_automatically_and_bounds_the_file():
+    import entropy_arb.recorder as R
+    e_book, h_book = OrderBook(), OrderBook()
+    path = os.path.join(tempfile.mkdtemp(), "minutes.csv")
+    set_book(e_book, 100.09, 100.11)
+    set_book(h_book, 99.99, 100.01)
+    every = R.PRUNE_EVERY_ROWS
+    R.PRUNE_EVERY_ROWS = 10
+    try:
+        # a fake clock walking forward one minute at a time for 8 hours,
+        # retaining 2 -> the file must stop growing, not grow for 8h
+        rec = MinuteRecorder(path, e_book, h_book, staleness_sec=1e9,
+                             retain_hours=2.0)
+        t = 1_700_000_000.0
+        for m in range(8 * 60):
+            rec.sample(t + m * 60)
+        rec.close()
+    finally:
+        R.PRUNE_EVERY_ROWS = every
+    rows = list(csv.DictReader(open(path)))
+    assert rec.rows_pruned > 0
+    assert len(rows) <= 2 * 60 + R.PRUNE_EVERY_ROWS, len(rows)

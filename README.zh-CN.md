@@ -133,6 +133,10 @@ python3 main.py --symbol SNDK --hedge lighter-rh
 约为 1.0），因此其表格与建议值可直接填入配置。`--hours 24`
 可只分析最近数据；溢价中枢会漂移，请定期重新分析并更新 `config.yaml`。
 
+这张表才是重点：**带宽本身就是「触发频率」与「每次往返收益」之间的取舍**。
+`--fees-bps` 现在默认从 `--config` 读取两个交易所的 `taker_fee_bps`，不再是
+静默的 0。数据不足 24 小时时会直接提示此时的中枢还不足以用来交易。
+
 ### 参数保鲜：`tools/monitor.py`
 
 「定期重新测量」是最容易被忽略的一步。`tools/monitor.py` 把它自动化：
@@ -178,6 +182,7 @@ Slack / Discord / 飞书用。ntfy.sh 的公开 topic 没有鉴权——知道�
 | `one_sided` | 用你的阈值在 24h 上回放，一个方向触发数 ≥ 另一方向的 5 倍，或某方向从不触发 | WARN / CRIT |
 | `no_signal` | 两个方向都几乎不再触发（相对当前波动，带宽过宽） | WARN |
 | `overfiring` | 某方向在超过 50% 的分钟触发（带宽过窄，易吃逆向选择） | WARN |
+| `not_trading` | band 被反复穿越却没有任何成交，且此前有过成交记录 | CRIT |
 | `data_stale` | 最新一行数据超过 10 分钟未更新——采集器或行情已断 | CRIT |
 | `data_gaps` / `data_quality` | 窗口内缺失分钟 > 20%，或每分钟平均采样 < 45/60 | WARN |
 | `volatility_shift` | 近期溢价标准差低于基线 0.5 倍或高于 2 倍 | WARN |
@@ -319,7 +324,8 @@ entropy_arb/venue_lighter.py  zkLighter 适配器（主网、Robinhood 链）
 entropy_arb/engine.py    双交易所策略主循环
 entropy_arb/dashboard.py Rich 终端仪表盘
 entropy_arb/recorder.py  分钟级盘口数据采集
-tools/analyze.py         minutes.csv -> 阈值建议
+entropy_arb/premium.py   两个工具共用的溢价统计
+tools/analyze.py         minutes.csv -> 触发频率表 + 阈值建议
 tools/monitor.py         配置失效告警
 tests/                   python3 -m pytest tests/
 ```

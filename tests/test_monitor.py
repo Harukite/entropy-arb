@@ -278,8 +278,84 @@ def test_load_trades_filters_window_and_failures():
         w.writerow([now - 300, "sell_entropy", "5.0", "0.0", 0])   # failed
         w.writerow([now - 99999, "sell_entropy", "9.0", "9.0", 1])  # too old
     got = load_trades(path, hours=1.0, now=now)
-    assert got == {"n": 2, "sell": 1, "buy": 1, "exp": 3.0, "fill": 2.7}
+    assert got["n"] == 2 and got["sell"] == 1 and got["buy"] == 1
+    assert got["exp"] == 3.0 and got["fill"] == 2.7
+    # the whole-file view: 3 successful executions, newest 100s ago
+    assert got["total"] == 3 and got["last_ts"] == now - 100
     assert load_trades(path + ".missing", 1.0, now) is None
+
+
+# ---------------------------------------------------- engine stopped trading
+
+def _traded_before(now, last_ago_min, in_window=0):
+    return {"n": in_window, "sell": in_window, "buy": 0, "exp": 1.0,
+            "fill": 1.0, "total": 20, "last_ts": now - last_ago_min * 60}
+
+
+def test_not_trading_fires_when_the_band_crosses_but_nothing_executes():
+    """A halted engine writes no trades while the recorder keeps writing
+    minutes — without this rule that is indistinguishable from calm."""
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [12.0] * 60)                  # band crossed every minute
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 60) * 60
+    thr = Thresholds(0.0, 1.0, 1.0)
+    assert firings(st, thr, 0.0)[0] >= o.min_fires
+
+    a = ev(st, None, thr, _traded_before(o.now, 120), o)
+    assert sev(a, "not_trading") == "CRIT"
+    assert "engine.log" in next(x for x in a if x.rule == "not_trading").action
+
+    # traded recently -> not an outage
+    assert "not_trading" not in rules(
+        ev(st, None, thr, _traded_before(o.now, 1), o))
+    # executions inside the window -> nothing wrong
+    assert "not_trading" not in rules(
+        ev(st, None, thr, _traded_before(o.now, 120, in_window=4), o))
+
+
+def test_not_trading_is_silent_without_a_trading_history():
+    """--record-only, or a bot that has never filled: no trades.csv rows at
+    all is not an outage, and must not page anyone."""
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [12.0] * 60)
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 60) * 60
+    thr = Thresholds(0.0, 1.0, 1.0)
+    assert "not_trading" not in rules(ev(st, None, thr, None, o))
+    empty = {"n": 0, "sell": 0, "buy": 0, "exp": 0.0, "fill": 0.0,
+             "total": 0, "last_ts": 0.0}
+    assert "not_trading" not in rules(ev(st, None, thr, empty, o))
+
+
+def test_not_trading_needs_the_band_to_have_been_crossed():
+    """No signal + no trades is a calm market, not a broken engine."""
+    path = os.path.join(tempfile.mkdtemp(), "m.csv")
+    write_csv(path, [5.0] * 60)
+    st = summarize(load_rows(path, 0, 10, now=(T0 + 60) * 60))
+    o = opts(hours=0)
+    o.now = (T0 + 60) * 60
+    thr = Thresholds(5.0, 40.0, 40.0)             # unreachable band
+    assert firings(st, thr, 0.0) == (0, 0)
+    assert "not_trading" not in rules(
+        ev(st, None, thr, _traded_before(o.now, 300), o))
+
+
+def test_csv_defaults_to_the_recorder_path_in_the_config():
+    """--record spawns a child that writes config's recorder.csv; watching a
+    different file reports healthy recording as a permanent data_stale."""
+    d = tempfile.mkdtemp()
+    cfg = os.path.join(d, "config.yaml")
+    with open(cfg, "w") as fh:
+        fh.write("thresholds:\n  midline_bps: 5.0\n  upper_bps: 4.0\n"
+                 "  lower_bps: 4.0\nrecorder:\n  csv: logs/premium_data.csv\n")
+    o = build_parser().parse_args([])
+    o.config = cfg
+    _thr, _p, _f, rec_csv = read_config(cfg, o)
+    assert rec_csv == "logs/premium_data.csv"
+    assert o.csv is None            # no hardcoded default to disagree with
 
 
 # ------------------------------------------------------- statistical honesty
@@ -457,7 +533,7 @@ def test_fees_default_to_the_configured_taker_fees():
               taker_fee_bps: 1.0
         """))
     o = opts()
-    thr, params, fees = read_config(cfg, o)
+    thr, params, fees, _rec = read_config(cfg, o)
     assert thr.midline_bps == 5.0
     assert fees == 1.0                       # summed across both venues
     # and the parser no longer pretends zero is the answer

@@ -145,6 +145,11 @@ suggestions translate directly into config values. `--hours 24` restricts to
 recent data; premiums drift, so re-run it regularly and update
 `config.yaml`.
 
+The table is the point: the band *is* the trade-off between how often you
+fire and what a round trip earns, and `--fees-bps` now defaults to both
+venues' `taker_fee_bps` from `--config` rather than a silent 0. Below 24 h of
+data it says outright that the midline is not yet worth trading on.
+
 ### Staying current: `tools/monitor.py`
 
 Re-measuring by hand is the step everyone skips. `tools/monitor.py` does it
@@ -195,6 +200,7 @@ warning becomes critical.
 | `one_sided` | replaying your thresholds over 24 h, one direction fires ≥ 5× the other — or never | WARN / CRIT |
 | `no_signal` | neither direction reaches the band any more (band too wide for the regime) | WARN |
 | `overfiring` | one direction fires in > 50% of minutes (band too tight — adverse selection) | WARN |
+| `not_trading` | the band was crossed repeatedly yet nothing executed, and the bot has traded before | CRIT |
 | `data_stale` | newest minute row older than 10 min — recorder or feeds are down | CRIT |
 | `data_gaps` / `data_quality` | > 20% of minutes missing, or < 45 of 60 samples/min | WARN |
 | `volatility_shift` | recent premium std is < 0.5× or > 2× the long baseline | WARN |
@@ -351,7 +357,8 @@ entropy_arb/venue_lighter.py  zkLighter adapter (mainnet, Robinhood chain)
 entropy_arb/engine.py    the two-venue strategy loop
 entropy_arb/dashboard.py Rich terminal dashboard
 entropy_arb/recorder.py  1-minute orderbook bars
-tools/analyze.py         minutes.csv -> suggested thresholds
+entropy_arb/premium.py   premium statistics shared by both tools below
+tools/analyze.py         minutes.csv -> frequency table + suggested thresholds
 tools/monitor.py         alerts when config.yaml has gone stale
 tests/                   python3 -m pytest tests/
 ```

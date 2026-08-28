@@ -37,11 +37,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
+
+from entropy_arb.premium import (  # noqa: E402
+    CANDIDATE_BANDS, MIDLINE_MIN_HOURS, Stats, Thresholds, block_bootstrap_ci,
+    firings, load_rows, measure_midline, pctl, rooms, suggest, summarize)
 
 INFO, WARN, CRIT = "INFO", "WARN", "CRIT"
 _RANK = {INFO: 0, WARN: 1, CRIT: 2}
@@ -49,32 +53,6 @@ _EXIT = {INFO: 0, WARN: 1, CRIT: 2}
 
 
 # --------------------------------------------------------------------- model
-
-@dataclass
-class Thresholds:
-    """The three config numbers, and the two hurdles they imply.
-
-    These are the `base` of engine._eff_threshold only. The engine adds
-    _inv_add_bps() on top — the inventory ladder, which charges extra bps for
-    adding to a position past inventory.floor_frac of its cap. A replay here
-    cannot reproduce that: it would need the position history, not just the
-    books. So every firing count in this tool is an UPPER BOUND on what the
-    engine would have done, and the gap grows with how full the book is.
-    """
-    midline_bps: float
-    upper_bps: float
-    lower_bps: float
-
-    @property
-    def sell_hurdle(self) -> float:
-        """Net hurdle for SELL entropy / BUY hedge, before the ladder."""
-        return self.midline_bps + self.upper_bps
-
-    @property
-    def buy_hurdle(self) -> float:
-        """Net hurdle for BUY entropy / SELL hedge. May be negative by design."""
-        return self.lower_bps - self.midline_bps
-
 
 @dataclass
 class Windows:
@@ -113,151 +91,6 @@ class Params:
     scale_bps: float = 10.0
 
 
-@dataclass
-class Stats:
-    """Aggregates of one window of minute rows."""
-    n: int = 0
-    span_h: float = 0.0
-    first_ts: float = 0.0
-    last_ts: float = 0.0
-    median: float = float("nan")
-    mean: float = float("nan")
-    std: float = float("nan")
-    p5: float = float("nan")
-    p95: float = float("nan")
-    mean_samples: float = 0.0
-    missing_frac: float = 0.0
-    prem: List[float] = field(default_factory=list)      # in time order
-    sell_max: List[float] = field(default_factory=list)
-    buy_max: List[float] = field(default_factory=list)
-
-    def median_ci(self):
-        return block_bootstrap_ci(self.prem)
-
-    @property
-    def ok(self) -> bool:
-        return self.n > 0
-
-
-# ----------------------------------------------------------------- utilities
-
-def pctl(sorted_vals: List[float], q: float) -> float:
-    """Linear-interpolated percentile of a pre-sorted list, q in [0, 100]."""
-    if not sorted_vals:
-        return float("nan")
-    k = (len(sorted_vals) - 1) * q / 100.0
-    lo, hi = math.floor(k), math.ceil(k)
-    if lo == hi:
-        return sorted_vals[int(k)]
-    return sorted_vals[lo] * (hi - k) + sorted_vals[hi] * (k - lo)
-
-
-def block_bootstrap_ci(values: List[float], *, iters: int = 400,
-                       alpha: float = 0.05, seed: int = 20240607):
-    """(lo, hi) confidence interval for the median of an autocorrelated
-    series, by moving-block bootstrap.
-
-    Minute premiums are strongly autocorrelated, so the iid standard error
-    understates the uncertainty badly. Blocks of ~sqrt(n) preserve the local
-    dependence. The seed is fixed: a monitor whose alerts flip between runs on
-    the same data is worse than no monitor.
-    """
-    n = len(values)
-    if n < 30:
-        return float("nan"), float("nan")
-    block = max(5, min(int(math.sqrt(n)), n // 4))
-    rng = random.Random(seed)
-    n_blocks = math.ceil(n / block)
-    meds = []
-    for _ in range(iters):
-        sample: List[float] = []
-        for _ in range(n_blocks):
-            i = rng.randrange(0, n - block + 1)
-            sample.extend(values[i:i + block])
-        sample.sort()
-        meds.append(pctl(sample, 50))
-    meds.sort()
-    return pctl(meds, 100 * alpha / 2), pctl(meds, 100 * (1 - alpha / 2))
-
-
-def load_rows(path: str, hours: float, min_samples: int,
-              now: Optional[float] = None) -> List[dict]:
-    """Minute rows from the recorder CSV, newest last."""
-    now = time.time() if now is None else now
-    cutoff = now - hours * 3600 if hours > 0 else 0.0
-    rows = []
-    with open(path, newline="") as fh:
-        for r in csv.DictReader(fh):
-            try:
-                ts = float(r["minute_ts"])
-                if ts < cutoff or int(r["samples"]) < min_samples:
-                    continue
-                rows.append({
-                    "ts": ts,
-                    "prem": float(r["premium_close_bps"]),
-                    "std": float(r["premium_std_bps"]),
-                    "sell_max": float(r["sell_edge_max_bps"]),
-                    "buy_max": float(r["buy_edge_max_bps"]),
-                    "samples": int(r["samples"]),
-                })
-            except (KeyError, ValueError):
-                continue
-    rows.sort(key=lambda r: r["ts"])
-    return rows
-
-
-def summarize(rows: List[dict]) -> Stats:
-    s = Stats()
-    if not rows:
-        return s
-    prem = sorted(r["prem"] for r in rows)
-    s.n = len(rows)
-    s.first_ts, s.last_ts = rows[0]["ts"], rows[-1]["ts"]
-    s.span_h = (s.last_ts - s.first_ts) / 3600.0 + 1 / 60.0
-    s.mean = sum(prem) / s.n
-    s.std = math.sqrt(max(sum(x * x for x in prem) / s.n - s.mean ** 2, 0.0))
-    s.median, s.p5, s.p95 = pctl(prem, 50), pctl(prem, 5), pctl(prem, 95)
-    s.mean_samples = sum(r["samples"] for r in rows) / s.n
-    expected = round((s.last_ts - s.first_ts) / 60.0) + 1
-    s.missing_frac = max(expected - s.n, 0) / expected if expected > 0 else 0.0
-    s.prem = [r["prem"] for r in rows]
-    s.sell_max = [r["sell_max"] for r in rows]
-    s.buy_max = [r["buy_max"] for r in rows]
-    return s
-
-
-def firings(st: Stats, thr: Thresholds, fees_bps: float) -> tuple:
-    """Minutes each direction would have fired under `thr` (same arithmetic as
-    the engine: recorded edges are pre-fee, thresholds are net-of-fee)."""
-    sell = sum(1 for x in st.sell_max if x >= thr.sell_hurdle + fees_bps)
-    buy = sum(1 for x in st.buy_max if x >= thr.buy_hurdle + fees_bps)
-    return sell, buy
-
-
-def measure_midline(st: Stats) -> float:
-    return round(st.median, 1) or 0.0
-
-
-def suggest(st: Stats, fees_bps: float,
-            midline: Optional[float] = None) -> Thresholds:
-    """Thresholds from recorded data, as tools/analyze.py derives them.
-
-    `midline` is passed in when it was measured on the longer window: the
-    centre is a structural number, the band tracks the current regime.
-    """
-    midline = measure_midline(st) if midline is None else midline
-
-    def band(rooms: List[float]) -> float:
-        p90 = pctl(sorted(rooms), 90)
-        return 1.0 if math.isnan(p90) else max(round(p90 * 2) / 2, 1.0)
-
-    return Thresholds(
-        midline_bps=midline,
-        upper_bps=band([x - midline - fees_bps for x in st.sell_max]),
-        lower_bps=band([x + midline - fees_bps for x in st.buy_max]),
-    )
-
-
 # --------------------------------------------------------------------- rules
 
 def evaluate(w: Windows, thr: Thresholds, sug: Thresholds, params: Params,
@@ -285,10 +118,16 @@ def evaluate(w: Windows, thr: Thresholds, sug: Thresholds, params: Params,
 
     def band_fix(zh: str) -> str:
         # the direction comes from the data (p90 of this window), never from
-        # the rule name — saying "widen" while the number drops reads as a bug
+        # the rule name — saying "widen" while the number drops reads as a bug.
+        # p90 is one point on a curve: the band IS the trade-off between how
+        # often you fire and what a round trip earns, and only analyze.py
+        # shows that curve — so point at it with the arguments already filled
+        # in rather than presenting one number as the answer.
         return (f"re-fit the band to this window: upper_bps {thr.upper_bps:g} "
                 f"-> {sug.upper_bps:g}, lower_bps {thr.lower_bps:g} -> "
-                f"{sug.lower_bps:g} (p90) / {zh}")
+                f"{sug.lower_bps:g} (p90); see the frequency/edge trade-off "
+                f"with: python3 tools/analyze.py --csv {opt.csv} --config "
+                f"{opt.config} --hours {opt.hours:g} / {zh}")
 
     # --- 5. data stale: the recorder or a feed died. Checked first: every
     # other rule reads numbers that are only meaningful if data is flowing.
@@ -429,6 +268,29 @@ def evaluate(w: Windows, thr: Thresholds, sug: Thresholds, params: Params,
                 f"{sug.midline_bps:g}, upper_bps {sug.upper_bps:g}, "
                 f"lower_bps {sug.lower_bps:g} / 三个参数一起重算"))
 
+    # --- 9. the band was crossed but nothing traded. Every other execution
+    # rule is gated on having trades to look at, so a bot that has STOPPED
+    # trading fires none of them — a halted engine (max_consecutive_errors),
+    # a paused venue, exhausted margin and a filled position cap all look
+    # exactly like a quiet market from the CSV alone. This is the rule that
+    # tells them apart, and it is the one an operator actually needs.
+    if trades is not None and trades.get("total", 0) > 0:
+        quiet_min = (opt.now - trades.get("last_ts", 0.0)) / 60.0
+        crossings = r_sell + r_buy
+        if trades["n"] == 0 and crossings >= opt.min_fires \
+                and quiet_min > opt.no_trade_min:
+            out.append(Alert(
+                "not_trading", CRIT, "signal fired but nothing traded",
+                f"the band was crossed on {crossings} of the last "
+                f"{recent.n} minutes, yet no execution in "
+                f"{quiet_min:.0f} min (last one "
+                f"{quiet_min / 60:.1f}h ago) — the engine is not acting on "
+                f"its own signal / 有信号却无成交，引擎可能已停止交易",
+                "not a threshold problem — check logs/engine.log for HALTED "
+                "(max_consecutive_errors), a paused or rate-limited venue, "
+                "margin rejections, or a position at max_position_usd / "
+                "查看 engine.log：停机、场馆暂停、保证金不足或已打满仓位上限"))
+
     # --- 8. execution quality (only when trades.csv exists)
     if trades and trades["n"] >= opt.min_trades:
         exp, fill = trades["exp"], trades["fill"]
@@ -476,16 +338,26 @@ def evaluate(w: Windows, thr: Thresholds, sug: Thresholds, params: Params,
 # ------------------------------------------------------------------- trades
 
 def load_trades(path: str, hours: float, now: float) -> Optional[dict]:
-    """Aggregate logs/trades.csv over the window (None when absent)."""
+    """Aggregate logs/trades.csv over the window (None when absent).
+
+    `last_ts` is the newest execution in the WHOLE file, not just the window:
+    without it, an engine that has stopped trading is indistinguishable from
+    one that has never traded — and only the first is an emergency.
+    """
     if not os.path.exists(path):
         return None
     cutoff = now - hours * 3600 if hours > 0 else 0.0
-    agg = {"n": 0, "sell": 0, "buy": 0, "exp": 0.0, "fill": 0.0}
+    agg = {"n": 0, "sell": 0, "buy": 0, "exp": 0.0, "fill": 0.0,
+           "last_ts": 0.0, "total": 0}
     try:
         with open(path, newline="") as fh:
             for r in csv.DictReader(fh):
                 try:
-                    if float(r["ts"]) < cutoff or int(r["ok"]) != 1:
+                    ts, ok = float(r["ts"]), int(r["ok"])
+                    if ok == 1:
+                        agg["total"] += 1
+                        agg["last_ts"] = max(agg["last_ts"], ts)
+                    if ts < cutoff or ok != 1:
                         continue
                     agg["n"] += 1
                     agg["sell" if r["direction"] == "sell_entropy" else "buy"] += 1
@@ -980,7 +852,7 @@ def run_exec(cmd: str, alerts: List[Alert], text: str) -> None:
 # ----------------------------------------------------------------- one cycle
 
 def read_config(path: str, opt):
-    """(Thresholds, Params, fees_bps) from config.yaml. Missing sections fall
+    """(Thresholds, Params, fees_bps, recorder_csv) from config.yaml. Missing sections fall
     back to the same defaults entropy_arb/config.py applies, so a remedy
     always has a real number to quote."""
     import yaml
@@ -1020,17 +892,26 @@ def read_config(path: str, opt):
         staleness_sec=g("execution", "staleness_sec", 10.0),
         floor_frac=g("inventory", "floor_frac", 0.5),
         scale_bps=g("inventory", "scale_bps", 10.0),
-    ), fees
+    ), fees, (raw.get("recorder") or {}).get("csv", "logs/minutes.csv")
 
 
 def cycle(opt, rec: Optional["Recorder"] = None) -> int:
     opt.now = time.time()
     try:
-        thr, params, cfg_fees = read_config(opt.config, opt)
+        thr, params, cfg_fees, rec_csv = read_config(opt.config, opt)
     except FileNotFoundError:
         raise SystemExit(f"monitor: config '{opt.config}' not found — copy "
                          f"config.example.yaml, or pass --midline/--upper/"
                          f"--lower / 未找到配置文件")
+    # config.yaml's recorder.csv is where the bot — and any child started by
+    # --record — actually writes. Reading a different file means healthy
+    # recording gets reported as a permanent data_stale.
+    if opt.csv is None:
+        opt.csv = rec_csv
+    elif os.path.abspath(opt.csv) != os.path.abspath(rec_csv):
+        print(f"monitor: --csv {opt.csv} is not the recorder.csv in "
+              f"{opt.config} ({rec_csv}) — watching {opt.csv} anyway / "
+              f"监控的文件与配置中的采集文件不一致", file=sys.stderr)
     if opt.fees_bps is None:
         opt.fees_bps = cfg_fees
         opt.fees_from_config = True
@@ -1126,7 +1007,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="alert when recorded data says config.yaml has gone stale",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument("--csv", default="logs/minutes.csv")
+    p.add_argument("--csv", default=None,
+                   help="minute data to read (default: recorder.csv from the "
+                        "config, i.e. the file the bot actually writes)")
     p.add_argument("--trades-csv", default="logs/trades.csv")
     p.add_argument("--config", default="config.yaml")
     p.add_argument("--state", default="logs/monitor_state.json",
@@ -1169,6 +1052,9 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--vol-ratio-hi", type=float, default=2.0)
     g.add_argument("--vol-ratio-lo", type=float, default=0.5)
     g.add_argument("--min-trades", type=int, default=5)
+    g.add_argument("--no-trade-min", type=float, default=30.0,
+                   help="minutes without an execution, while the band is "
+                        "being crossed, before not_trading fires")
     g.add_argument("--fill-ratio-warn", type=float, default=0.6)
     # optional child process
     r = p.add_argument_group("data recorder (optional child process)")

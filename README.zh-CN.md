@@ -133,16 +133,6 @@ python3 main.py --symbol SNDK --hedge lighter-rh
 约为 1.0），因此其表格与建议值可直接填入配置。`--hours 24`
 可只分析最近数据；溢价中枢会漂移，请定期重新分析并更新 `config.yaml`。
 
-**数据保留。** `recorder.retain_hours`（默认 48）限制文件大小：超期的行由
-采集器自己删除，约每小时一次。**必须由采集器来做**——该文件被以追加模式持有，
-外部进程裁剪它，要么替换 inode（此后写入的每一行都进了一个没人读得到的文件），
-要么在陈旧的偏移量上截断（下次追加会先补一段 `\0` 空洞）。48 小时足以覆盖中枢
-所需的 24 小时窗口。`logs/trades.csv` 不做清理：它是成交记录，每笔一行，而且
-`not_trading` 要读它的最后一条来区分「引擎停了」和「从未启动」。
-
-超过保留期的窗口会被自动收窄并在 stderr 提示——48 小时的数据配 `72h` 基线，
-实际就是 48 小时基线，那就应该说出来。
-
 ### 参数保鲜：`tools/monitor.py`
 
 「定期重新测量」是最容易被忽略的一步。`tools/monitor.py` 把它自动化：
@@ -296,7 +286,7 @@ monitor 一致，确保二者不会漂移。
 | `inventory.scale_bps` / `floor_frac` | 库存阶梯（仓位超过上限的 `floor_frac` 后额外加价） | 10 / 0.5 |
 | `execution.premium_persist_sec` | 信号需持续多久才触发 | 0.3 |
 | `execution.*` | 滑点保护、超时、对账周期等 | 见配置文件 |
-| `recorder.*` | 分钟数据采集器；`retain_hours` 限制文件大小（0 = 永久保留） | 开启，`logs/minutes.csv`，48 小时 |
+| `recorder.*` | 分钟数据采集器 | 开启，`logs/minutes.csv` |
 | `logging.dashboard` / `logging.file` | 终端仪表盘；开启时日志写入文件 | 开启，`logs/engine.log` |
 
 ## 密钥配置（`.env`，仅实盘需要）

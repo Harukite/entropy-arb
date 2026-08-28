@@ -98,30 +98,18 @@ class _MinuteAgg:
                 self.n]
 
 
-# Rows older than retain_hours are dropped, and only ever by this class:
-# the file is held open in append mode, so an outside pruner either replaces
-# the inode (and every later row is written to a deleted file) or truncates
-# under a stale offset (and the next append leaves a hole of NULs). The writer
-# is the only process that can do it safely.
-PRUNE_EVERY_ROWS = 60           # ~hourly; a 48h file is ~400 KB to rewrite
-
-
 class MinuteRecorder:
     def __init__(self, path: str, entropy_book: OrderBook, hedge_book: OrderBook,
-                 staleness_sec: float, interval_sec: float = 1.0,
-                 retain_hours: float = 48.0) -> None:
+                 staleness_sec: float, interval_sec: float = 1.0) -> None:
         self.path = path
         self.entropy_book = entropy_book
         self.hedge_book = hedge_book
         self.staleness_sec = staleness_sec
         self.interval_sec = interval_sec
-        self.retain_hours = retain_hours
         self.rows_written = 0
-        self.rows_pruned = 0
         self._agg: Optional[_MinuteAgg] = None
         self._fh = None
         self._writer = None
-        self._since_prune = 0
 
     def _open(self) -> None:
         d = os.path.dirname(self.path)
@@ -142,7 +130,7 @@ class MinuteRecorder:
             self._fh.flush()
         log.info("recording 1-minute orderbook data -> %s", self.path)
 
-    def _flush_agg(self, now: Optional[float] = None) -> None:
+    def _flush_agg(self) -> None:
         if self._agg is None or self._agg.n == 0:
             self._agg = None
             return
@@ -152,20 +140,13 @@ class MinuteRecorder:
         self._fh.flush()
         self.rows_written += 1
         self._agg = None
-        self._since_prune += 1
-        if self.retain_hours > 0 and self._since_prune >= PRUNE_EVERY_ROWS:
-            self._since_prune = 0
-            # the caller's clock, not wall time: sample() is driven by an
-            # explicit `now`, and a pruner on a different clock would delete
-            # the very rows that clock is writing
-            self.prune(now)
 
     def sample(self, now: Optional[float] = None) -> None:
         """Take one sample; call ~1/sec. Rolls the minute over as needed."""
         now = time.time() if now is None else now
         minute = int(now // 60)
         if self._agg is not None and self._agg.minute != minute:
-            self._flush_agg(now)
+            self._flush_agg()
         if not (self.entropy_book.is_fresh(self.staleness_sec)
                 and self.hedge_book.is_fresh(self.staleness_sec)):
             return
@@ -176,72 +157,6 @@ class MinuteRecorder:
         if self._agg is None:
             self._agg = _MinuteAgg(minute)
         self._agg.add(e_bid, e_ask, h_bid, h_ask)
-
-    def prune(self, now: Optional[float] = None) -> int:
-        """Drop rows older than retain_hours. Returns how many were removed.
-
-        Rewrites to a temporary file and replaces, then reopens: safe because
-        this process is the only writer, and cheap because the retained window
-        is bounded (48h is ~2900 rows). Housekeeping must never take the
-        recorder down, so any failure is logged and the file left as it is.
-        """
-        if self.retain_hours <= 0:
-            return 0
-        now = time.time() if now is None else now
-        cutoff = now - self.retain_hours * 3600.0
-        tmp = self.path + ".prune"
-        closed = False
-        try:
-            if not os.path.exists(self.path):
-                return 0
-            kept, dropped = [], 0
-            with open(self.path, newline="") as fh:
-                reader = csv.reader(fh)
-                header = next(reader, None)
-                if header != HEADER:
-                    return 0            # foreign or rotated file: leave it
-                for row in reader:
-                    try:
-                        fresh = float(row[0]) >= cutoff
-                    except (IndexError, ValueError):
-                        fresh = True    # unparseable: keep, never silently eat
-                    if fresh:
-                        kept.append(row)
-                    else:
-                        dropped += 1
-            if not dropped:
-                return 0
-            with open(tmp, "w", newline="") as out:
-                w = csv.writer(out)
-                w.writerow(HEADER)
-                w.writerows(kept)
-                out.flush()
-                os.fsync(out.fileno())
-            if self._fh is not None:
-                self._fh.close()
-                self._fh = self._writer = None
-                closed = True
-            os.replace(tmp, self.path)
-            self.rows_pruned += dropped
-            log.info("pruned %d row(s) older than %.0fh from %s (%d kept)",
-                     dropped, self.retain_hours, self.path, len(kept))
-            return dropped
-        except OSError:
-            log.exception("prune failed — leaving %s as it is", self.path)
-            return 0
-        finally:
-            if os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-            # only reopen a handle we closed: prune must not open (and, via
-            # _open's header check, rotate) a file this recorder never had
-            if closed and self._fh is None:
-                try:
-                    self._open()
-                except OSError:
-                    log.exception("could not reopen %s after prune", self.path)
 
     def close(self) -> None:
         """Flush the partial minute and close the file (call on shutdown)."""

@@ -91,14 +91,6 @@ execution:
 recorder:
   enabled: true
   csv: logs/minutes.csv
-  # How much history to keep. Older rows are dropped by the recorder itself
-  # roughly once an hour — it holds the file open for append, so nothing else
-  # can trim it safely. 48h covers the 24h the midline is measured over with
-  # room to spare; 0 disables pruning and the file grows forever.
-  # 数据保留时长。超期的行由采集器自己定期删除（它以追加模式持有该文件，
-  # 其他进程无法安全裁剪）。48 小时足以覆盖中枢所需的 24 小时窗口；
-  # 设为 0 表示不清理，文件将无限增长。
-  retain_hours: 48
 
 # ==================== LOGGING & DASHBOARD / 日志与仪表盘 ====================
 # On a terminal the bot shows a live Rich dashboard (books, signal, positions,

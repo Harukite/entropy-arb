@@ -368,7 +368,7 @@ def test_csv_defaults_to_the_recorder_path_in_the_config():
                  "  lower_bps: 4.0\nrecorder:\n  csv: logs/premium_data.csv\n")
     o = build_parser().parse_args([])
     o.config = cfg
-    _thr, _p, _f, rec_csv, _ret = read_config(cfg, o)
+    _thr, _p, _f, rec_csv = read_config(cfg, o)
     assert rec_csv == "logs/premium_data.csv"
     assert o.csv is None            # no hardcoded default to disagree with
 
@@ -548,7 +548,7 @@ def test_fees_default_to_the_configured_taker_fees():
               taker_fee_bps: 1.0
         """))
     o = opts()
-    thr, params, fees, _rec, _ret = read_config(cfg, o)
+    thr, params, fees, _rec = read_config(cfg, o)
     assert thr.midline_bps == 5.0
     assert fees == 1.0                       # summed across both venues
     # and the parser no longer pretends zero is the answer
@@ -904,24 +904,3 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print(f"{name:50s} OK")
-
-
-def test_windows_are_clamped_to_the_retention_window():
-    """A 72h baseline against a 48h file is a 48h baseline. Silently
-    returning less data than the flag asked for hides that."""
-    from tools.monitor import cycle
-    d = tempfile.mkdtemp()
-    csv_path = write_csv(os.path.join(d, "m.csv"), [5.0] * 120)
-    cfg = os.path.join(d, "config.yaml")
-    with open(cfg, "w") as fh:
-        fh.write("thresholds:\n  midline_bps: 5.0\n  upper_bps: 4.0\n"
-                 "  lower_bps: 4.0\nrecorder:\n  retain_hours: 48\n")
-    o = build_parser().parse_args([])
-    o.config, o.csv = cfg, csv_path
-    o.state = os.path.join(d, "state.json")
-    o.trades_csv = os.path.join(d, "none.csv")
-    o.midline_hours, o.baseline_hours, o.hours = 96.0, 72.0, 6.0
-    o.quiet = True
-    cycle(o)
-    assert o.midline_hours == 48.0 and o.baseline_hours == 48.0
-    assert o.hours == 6.0                    # already inside retention

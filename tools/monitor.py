@@ -1077,8 +1077,7 @@ def run_exec(cmd: str, alerts: List[Alert], text: str) -> None:
 # ----------------------------------------------------------------- one cycle
 
 def read_config(path: str, opt):
-    """(Thresholds, Params, fees_bps, recorder_csv, retain_hours) from
-    config.yaml. Missing sections fall
+    """(Thresholds, Params, fees_bps, recorder_csv) from config.yaml. Missing sections fall
     back to the same defaults entropy_arb/config.py applies, so a remedy
     always has a real number to quote."""
     import yaml
@@ -1111,7 +1110,6 @@ def read_config(path: str, opt):
     # firing counts — which is what one_sided and no_signal are read from.
     fees = g("entropy", "taker_fee_bps", 0.0) + g("hedge", "taker_fee_bps", 0.0)
 
-    retain = float((raw.get("recorder") or {}).get("retain_hours", 48.0))
     return thr, Params(
         take_fraction=g("sizing", "take_fraction", 0.5),
         max_order_notional=g("sizing", "max_order_notional_usd", 500.0),
@@ -1119,14 +1117,13 @@ def read_config(path: str, opt):
         staleness_sec=g("execution", "staleness_sec", 10.0),
         floor_frac=g("inventory", "floor_frac", 0.5),
         scale_bps=g("inventory", "scale_bps", 10.0),
-    ), fees, (raw.get("recorder") or {}).get("csv", "logs/minutes.csv"), retain
+    ), fees, (raw.get("recorder") or {}).get("csv", "logs/minutes.csv")
 
 
 def cycle(opt, rec: Optional["Recorder"] = None) -> int:
     opt.now = time.time()
     try:
-        thr, params, cfg_fees, rec_csv, retain_h = read_config(opt.config,
-                                                              opt)
+        thr, params, cfg_fees, rec_csv = read_config(opt.config, opt)
     except FileNotFoundError:
         raise SystemExit(f"monitor: config '{opt.config}' not found — copy "
                          f"config.example.yaml, or pass --midline/--upper/"
@@ -1143,21 +1140,6 @@ def cycle(opt, rec: Optional["Recorder"] = None) -> int:
     if opt.fees_bps is None:
         opt.fees_bps = cfg_fees
         opt.fees_from_config = True
-    # recorder.retain_hours bounds what any window can possibly contain.
-    # Asking for more is not an error — it just silently returns less data
-    # than the flag says, which would make a 72h "baseline" a 48h one without
-    # telling anyone. Clamp, and say so once.
-    if retain_h > 0:
-        for name in ("hours", "midline_hours", "baseline_hours"):
-            want = getattr(opt, name)
-            if want > retain_h:
-                setattr(opt, name, retain_h)
-                if not getattr(opt, "_clamped", False):
-                    print(f"monitor: --{name.replace('_', '-')} {want:g}h "
-                          f"exceeds recorder.retain_hours ({retain_h:g}h) — "
-                          f"clamped / 窗口超过数据保留期，已收窄",
-                          file=sys.stderr)
-        opt._clamped = True
     try:
         rows = load_rows(opt.csv, opt.hours, opt.min_samples, opt.now)
         long_rows = load_rows(opt.csv, opt.midline_hours, opt.min_samples,
@@ -1263,7 +1245,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="long window for the midline and the one_sided check "
                         "— shorter windows cannot separate a wrong centre "
                         "from ordinary intraday drift")
-    p.add_argument("--baseline-hours", type=float, default=48.0,
+    p.add_argument("--baseline-hours", type=float, default=72.0,
                    help="long window for the volatility comparison (0 = off)")
     p.add_argument("--min-samples", type=int, default=10,
                    help="skip minutes with fewer fresh samples")

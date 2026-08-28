@@ -145,19 +145,6 @@ suggestions translate directly into config values. `--hours 24` restricts to
 recent data; premiums drift, so re-run it regularly and update
 `config.yaml`.
 
-**Retention.** `recorder.retain_hours` (default 48) bounds the file: rows
-older than that are dropped by the recorder itself, roughly once an hour. It
-has to be the recorder that does it — the file is held open in append mode, so
-an outside pruner either replaces the inode (and every later row is written to
-a file nothing can read) or truncates under a stale offset (and the next append
-leaves a hole of NULs). 48 h covers the 24 h the midline is measured over with
-room to spare. `logs/trades.csv` is never pruned: it is the execution record,
-one row per fill, and `not_trading` reads its last entry to tell an engine that
-has stopped from one that never started.
-
-Windows wider than the retention are clamped, with a note on stderr — a `72h`
-baseline against a 48 h file is a 48 h baseline, and should say so.
-
 ### Staying current: `tools/monitor.py`
 
 Re-measuring by hand is the step everyone skips. `tools/monitor.py` does it
@@ -331,7 +318,7 @@ errors), credentials in `.env`, and the markets on the command line
 | `inventory.scale_bps` / `floor_frac` | inventory ladder (extra bps past `floor_frac` of the cap) | 10 / 0.5 |
 | `execution.premium_persist_sec` | edge must persist before firing | 0.3 |
 | `execution.*` | slippage bounds, timeouts, reconcile cadence… | see file |
-| `recorder.*` | minute-data recorder; `retain_hours` bounds the file (0 = keep everything) | on, `logs/minutes.csv`, 48 h |
+| `recorder.*` | minute-data recorder | on, `logs/minutes.csv` |
 | `logging.dashboard` / `logging.file` | Rich dashboard on a tty; log file while it runs | on, `logs/engine.log` |
 
 ## Credentials (`.env`, live only)

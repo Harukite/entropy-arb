@@ -145,6 +145,159 @@ suggestions translate directly into config values. `--hours 24` restricts to
 recent data; premiums drift, so re-run it regularly and update
 `config.yaml`.
 
+### Staying current: `tools/monitor.py`
+
+Re-measuring by hand is the step everyone skips. `tools/monitor.py` does it
+on a schedule: it re-derives the premium from recent minute data, replays
+your **current** `config.yaml` thresholds against that data, and alerts when
+something has moved.
+
+```bash
+python3 tools/monitor.py                        # one shot (cron/systemd)
+python3 tools/monitor.py --interval 3600        # keep running, hourly
+python3 tools/monitor.py --webhook https://ntfy.sh/harukiCrypto
+```
+
+monitor **reads** `logs/minutes.csv`; it is the bot (`--record-only` or live)
+that writes it. For the single-command case, `--record SYMBOL:HEDGE` also runs
+the recorder as a child process:
+
+```bash
+python3 tools/monitor.py --interval 3600 --record SNDK:lighter-rh \
+        --webhook https://ntfy.sh/harukiCrypto
+```
+
+That requires `--interval`: a one-shot or cron run would spawn a new recorder
+every tick, and two processes appending to one CSV duplicate minute rows.
+The child's output goes to `logs/recorder.log`, its pid to
+`logs/recorder.pid`, and it is stopped with the monitor (SIGINT or SIGTERM).
+If a recorder is already running — its pid file is live, or the CSV was
+written in the last `--max-age-min` — monitor leaves the recording alone
+rather than starting a second writer. A child that exits is restarted, and
+after `3` failed starts monitor stops retrying and says so, since a recorder
+that cannot start is a configuration problem.
+
+`--webhook` auto-detects ntfy.sh topic URLs and publishes with a title,
+priority (WARN=high, CRIT=urgent) and tags; other URLs still POST
+`{"text": ...}` for Slack / Discord / 飞书. A public ntfy.sh topic is
+unauthenticated — anyone who knows the name can subscribe or publish; lock
+it with a token (`NTFY_TOKEN`) if that matters. The report is truncated at
+4 KB, ntfy's default message cap.
+
+It exits 0 clean / 1 warnings / 2 critical, so cron can gate on it. Alerts
+carry a per-rule cooldown so a standing condition does not notify every tick,
+and escalate immediately when a warning becomes critical. CRIT repeats on its
+own, shorter timer (`--crit-cooldown-sec`, default 30 min) — a stopped engine
+should keep saying so, while a band that no longer fits can wait out
+`--cooldown-sec` (6 h). A rule that clears is only forgotten once its cooldown
+has passed with the condition absent, so a value flapping across a threshold
+stays quiet instead of paging on every reappearance.
+
+| rule | fires when | severity |
+|---|---|---|
+| `midline_drift` | measured median (24 h) differs by ≥ 2 / 4 bps **and** the configured value is outside the bootstrap interval | WARN / CRIT |
+| `one_sided` | replaying your thresholds over 24 h, one direction fires ≥ 5× the other — or never | WARN / CRIT |
+| `no_signal` | neither direction reaches the band any more (band too wide for the regime) | WARN |
+| `overfiring` | one direction fires in > 50% of minutes (band too tight — adverse selection) | WARN |
+| `not_trading` | the band was crossed repeatedly yet nothing executed, and the bot has traded before | CRIT |
+| `data_stale` | newest minute row older than 10 min — recorder or feeds are down | CRIT |
+| `data_gaps` / `data_quality` | > 20% of minutes missing, or < 45 of 60 samples/min | WARN |
+| `volatility_shift` | recent premium std is < 0.5× or > 2× the long baseline | WARN |
+| `fill_quality` / `trade_skew` | with `logs/trades.csv`: realized edge < 60% of expected, or executions heavily one-sided | WARN |
+
+`one_sided` is the one to watch. A midline that is merely a little wrong
+still drifts slowly; a midline that kills one direction outright means
+inventory can only accumulate until it hits `max_position_usd` — and the
+premium round trip that was supposed to pay for it never happens. The rule
+catches that from the recorded data before the position cap does.
+
+Every alert says what to change, not just what is wrong. Each carries a
+`fix:` line naming the key and the number to type — computed from the same
+window, so `sizing.take_fraction 0.5 -> 0.25` quotes *your* current value:
+
+```
+[CRIT] midline_drift: midline drifted +5.12 bps
+        measured median +5.12 vs config +0.00 (configured midline is TOO LOW …)
+        fix: set thresholds.midline_bps: 0 -> 5.1 — with your current band that
+             moves the hurdles to SELL >= +12.10 / BUY >= +1.90 bps
+```
+
+When a signal-layer rule fires, the report ends with a ready-to-paste block
+and the evidence for it — what the same window would have done under the new
+numbers:
+
+```
+suggested config.yaml:
+  thresholds:
+    midline_bps:  5.1     # was 0
+    upper_bps:    7       # unchanged
+    lower_bps:    7       # unchanged
+  -> this window would have fired SELL 125 / BUY 152 minutes (now SELL 1383 / BUY 0)
+```
+
+That block is **withheld** whenever a data-quality rule also fired: a window
+full of gaps or stale samples is not something to retune against, and the
+report says so instead of suggesting numbers derived from it.
+
+### How much to trust the numbers
+
+Not all of the report is equally reliable, and the tool is built around that:
+
+- **Two windows, two timescales.** The midline and the `one_sided` verdict
+  are measured on `--midline-hours` (default 24 h); band fit, data health and
+  fill quality on `--hours` (default 6 h). This is not cosmetic: replaying a
+  *known-correct* config over rolling windows, `one_sided` mis-fires on ~65%
+  of 6 h windows and on none of the 24 h ones. A few hours cannot separate a
+  wrong centre from ordinary intraday drift.
+- **The midline carries a confidence interval.** A moving-block bootstrap
+  (blocks of ~√n, so autocorrelation is preserved — the iid standard error
+  understates the uncertainty badly) gives a 95% interval, printed on the
+  `midline` line. `midline_drift` fires only when the configured value is both
+  materially far (`--drift-warn`) *and* outside that interval. A window that
+  cannot tell does not alert.
+- **Short windows say so.** Below `--min-struct-hours` (12 h) the `one_sided`
+  verdict is labelled `PROVISIONAL` and capped at WARN, and the milder skew
+  check is not reported at all.
+- **Validation is out-of-sample.** `upper`/`lower` *are* the p90 of the window
+  they are quoted for, so an in-sample firing count is ~10% by construction
+  and proves nothing. The suggestion block instead fits on the first half of
+  the long window and reports firings on the unseen second half — and says so
+  plainly when even that fails to generalise.
+- **Fees are not yours to remember.** The hurdle replay is net-of-fee, and
+  `entropy.taker_fee_bps + hedge.taker_fee_bps` is read straight from the
+  config — the `config` line names the source. A forgotten ~1 bp on a
+  `tradexyz` hedge would move every firing count, which is what `one_sided`
+  and `no_signal` are read from. `--fees-bps` still overrides.
+- **Firing counts are an upper bound.** The engine's real hurdle is
+  `midline ± band` *plus* the inventory ladder (`_inv_add_bps`), which charges
+  up to `inventory.scale_bps` more for adding to a position past
+  `floor_frac` of its cap. Replaying books cannot reproduce that — it would
+  need the position history. So the engine fires no more often than the report
+  says, and less once inventory builds; the report labels the line accordingly
+  whenever the ladder is on.
+
+What remains optimistic, by construction: recorded edges are top-of-book, so
+real fills that walk depth are worse; a minute counts as "firing" if the edge
+cleared at any point in it, so `execution.premium_persist_sec` and
+`cooldown_sec` can only make the engine fire less; funding is not modelled at
+all. Treat `midline` as the trustworthy output, `upper`/`lower` as a starting
+point to tune from the firing table, and the position caps as the thing that
+actually bounds your risk.
+
+**It does not replace `tools/analyze.py`, it points at it.** A band remedy
+quotes the p90, but p90 is one point on a curve — the band *is* the trade-off
+between how often you fire and what a round trip earns, and only analyze.py
+tabulates that curve. So the remedy prints the exact command to see it, with
+`--fees-bps` filled in from your config (analyze.py defaults it to 0 and
+cannot read the config, so monitor spells it out rather than leaving the
+footgun loaded). The two hold separate implementations of the same
+statistics, and `tests/test_analyze_agreement.py` runs analyze.py as a black
+box and pins its output to monitor's, so they cannot drift apart.
+
+Every threshold above is a flag (`--drift-warn`, `--skew-ratio`,
+`--max-age-min`, …); `--json` emits the same report machine-readably, with
+each alert's `action` string and a `would_fire` count beside `measured`.
+
 ## Configuration
 
 Strategy lives in `config.yaml` (validated — unknown keys are startup
@@ -214,6 +367,7 @@ entropy_arb/engine.py    the two-venue strategy loop
 entropy_arb/dashboard.py Rich terminal dashboard
 entropy_arb/recorder.py  1-minute orderbook bars
 tools/analyze.py         minutes.csv -> suggested thresholds
+tools/monitor.py         alerts when config.yaml has gone stale
 tests/                   python3 -m pytest tests/
 ```
 

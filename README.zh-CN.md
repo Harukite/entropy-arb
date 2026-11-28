@@ -133,6 +133,140 @@ python3 main.py --symbol SNDK --hedge lighter-rh
 约为 1.0），因此其表格与建议值可直接填入配置。`--hours 24`
 可只分析最近数据；溢价中枢会漂移，请定期重新分析并更新 `config.yaml`。
 
+### 参数保鲜：`tools/monitor.py`
+
+「定期重新测量」是最容易被忽略的一步。`tools/monitor.py` 把它自动化：
+用最近的分钟数据重新测量溢价中枢，并用你**当前** `config.yaml` 里的阈值
+回放这段数据，一旦参数失效就告警。
+
+```bash
+python3 tools/monitor.py                        # 跑一次（配合 cron/systemd）
+python3 tools/monitor.py --interval 3600        # 常驻，每小时检查
+python3 tools/monitor.py --webhook https://ntfy.sh/harukiCrypto
+```
+
+monitor 只**读** `logs/minutes.csv`，写这个文件的是机器人本身
+（`--record-only` 或实盘）。如果想一条命令跑起来，用
+`--record SYMBOL:HEDGE` 让 monitor 顺带把采集器作为子进程拉起：
+
+```bash
+python3 tools/monitor.py --interval 3600 --record SNDK:lighter-rh \
+        --webhook https://ntfy.sh/harukiCrypto
+```
+
+这个参数必须配合 `--interval`：一次性运行或 cron 每次都会新起一个采集器，
+两个进程往同一个 CSV 追加会产生重复的分钟行。子进程输出写到
+`logs/recorder.log`，pid 写到 `logs/recorder.pid`，并随 monitor 一起停止
+（SIGINT 或 SIGTERM）。如果已经有采集器在跑——pid 文件里的进程还活着，或
+CSV 在 `--max-age-min` 内被写过——monitor 就不会再起第二个写入者。子进程
+退出会被自动重启；连续 `3` 次启动失败后停止重试并告警，因为起不来的采集器
+是配置问题，重试解决不了。
+
+`--webhook` 会识别 ntfy.sh 的 topic URL，按 ntfy 原生格式发送标题、优先级
+（WARN=high、CRIT=urgent）和标签；其它 URL 仍 POST `{"text": ...}`，给
+Slack / Discord / 飞书用。ntfy.sh 的公开 topic 没有鉴权——知道名字的人都能
+订阅或推送；需要的话用 token（`NTFY_TOKEN`）锁上。报告超过 4 KB 会被截断
+（ntfy 默认上限）。
+
+退出码 0 正常 / 1 警告 / 2 严重，可直接被 cron 判断。每条规则带独立冷却，
+持续存在的问题不会每次都轰炸；级别从警告升为严重时会立即再次通知。
+CRIT 使用单独的、更短的冷却（`--crit-cooldown-sec`，默认 30 分钟）——引擎停了
+就该反复提醒，而带宽不合适可以等满 `--cooldown-sec`（6 小时）。另外，某条规则
+消失后要等它自己的冷却期满才会被真正遗忘，因此在阈值附近来回抖动的条件不会
+每次重现都告警一次。
+
+| 规则 | 触发条件 | 级别 |
+|---|---|---|
+| `midline_drift` | 24h 实测中位数与配置相差 ≥ 2 / 4 bps，**且**配置值落在 bootstrap 区间之外 | WARN / CRIT |
+| `one_sided` | 用你的阈值在 24h 上回放，一个方向触发数 ≥ 另一方向的 5 倍，或某方向从不触发 | WARN / CRIT |
+| `no_signal` | 两个方向都几乎不再触发（相对当前波动，带宽过宽） | WARN |
+| `overfiring` | 某方向在超过 50% 的分钟触发（带宽过窄，易吃逆向选择） | WARN |
+| `not_trading` | band 被反复穿越却没有任何成交，且此前有过成交记录 | CRIT |
+| `data_stale` | 最新一行数据超过 10 分钟未更新——采集器或行情已断 | CRIT |
+| `data_gaps` / `data_quality` | 窗口内缺失分钟 > 20%，或每分钟平均采样 < 45/60 | WARN |
+| `volatility_shift` | 近期溢价标准差低于基线 0.5 倍或高于 2 倍 | WARN |
+| `fill_quality` / `trade_skew` | 存在 `logs/trades.csv` 时：实际收益 < 预期的 60%，或实际成交严重单边 | WARN |
+
+其中最值得盯的是 `one_sided`。中枢只是略微偏离时，仓位只会缓慢漂移；
+而一旦某个方向彻底打不开，仓位就只能单向堆积直到打满 `max_position_usd`，
+本该赚钱的那次溢价往返永远不会发生。这条规则能在持仓上限被打满之前，
+直接从采集数据里把它看出来。
+
+每条告警都会告诉你**该改什么**，而不只是哪里不对。每条都带一行 `fix:`，
+直接给出要改的配置项和目标数值——数值由同一段数据算出，且引用的是**你当前
+配置里的值**（例如 `sizing.take_fraction 0.5 -> 0.25`）：
+
+```
+[CRIT] midline_drift: midline drifted +5.12 bps
+        measured median +5.12 vs config +0.00 (configured midline is TOO LOW …)
+        fix: set thresholds.midline_bps: 0 -> 5.1 — with your current band that
+             moves the hurdles to SELL >= +12.10 / BUY >= +1.90 bps
+```
+
+只要信号层规则被触发，报告末尾还会给出一段可直接粘贴的配置，以及支撑它的
+证据——同一段数据在新参数下本该是什么表现：
+
+```
+suggested config.yaml / 建议改为:
+  thresholds:
+    midline_bps:  5.1     # was 0
+    upper_bps:    7       # unchanged
+    lower_bps:    7       # unchanged
+  -> this window would have fired SELL 125 / BUY 152 minutes (now SELL 1383 / BUY 0)
+```
+
+如果同时还报了数据质量类告警，这段建议会被**主动隐藏**：一段满是缺口或采样
+不足的数据不配用来调参，此时报告会直接说明原因，而不是给出基于坏数据算出的
+数字。
+
+### 这些数字有多可信
+
+报告里各项的可信度并不一样，工具本身就是围绕这一点设计的：
+
+- **两个窗口，两种时间尺度。** 中枢和 `one_sided` 判定用 `--midline-hours`
+  （默认 24 小时）；带宽拟合、数据健康、成交质量用 `--hours`（默认 6 小时）。
+  这不是可有可无的区分：拿一份**已知正确**的配置在滚动窗口上回放，
+  `one_sided` 在约 65% 的 6 小时窗口上误报，而在 24 小时窗口上一次都不报。
+  几个小时的数据分不清「中枢配错了」和「现在正好处在日内的某一段」。
+- **中枢带置信区间。** 采用移动分块 bootstrap（块长约 √n，以保留自相关——
+  独立同分布假设下的标准误会严重低估不确定性）给出 95% 区间，打印在
+  `midline` 那一行。只有当配置值**既**偏离足够大（`--drift-warn`）**又**落在
+  区间之外时，`midline_drift` 才会报警。分辨不出来的窗口不报警。
+- **窗口太短会明说。** 数据不足 `--min-struct-hours`（12 小时）时，
+  `one_sided` 结论标记为 `PROVISIONAL` 并降级为 WARN，较弱的失衡比检查则
+  完全不报。
+- **验证是样本外的。** `upper`/`lower` 本身**就是**所引用窗口的 p90，样本内
+  触发率必然约 10%，什么也证明不了。建议块改为用长窗口的前一半拟合、在
+  未见过的后一半上统计触发——并且在连这一步都无法泛化时直接说明。
+- **手续费不需要你记。** 门槛回放是扣费口径，
+  `entropy.taker_fee_bps + hedge.taker_fee_bps` 直接从配置读取，`config`
+  那一行会标明费用来源。用 tradexyz 对冲却忘了扣那约 1 bp，会改变所有触发
+  计数——而 `one_sided`、`no_signal` 全都是从触发计数读出来的。仍可用
+  `--fees-bps` 覆盖。
+- **触发次数是上界。** 引擎真正的门槛是 `midline ± band` **再加**库存阶梯
+  （`_inv_add_bps`）：持仓超过上限的 `floor_frac` 后继续同向加仓，最多要多付
+  `inventory.scale_bps`。只回放盘口无法复现这一项——那需要持仓历史。所以引擎
+  的实际触发不会多于报告里的数字，且仓位一旦堆积就会更少；阶梯启用时报告会
+  在该行明确标注。
+
+以下几处按构造就偏乐观：采集的 edge 是盘口顶档，真实成交要走深度，只会更差；
+只要一分钟内任一瞬间 edge 达标，该分钟就计为「触发」，因此
+`execution.premium_persist_sec` 与 `cooldown_sec` 只会让引擎触发得更少；
+资金费根本没有建模。请把 `midline` 当作可信输出，把 `upper`/`lower` 当作起点
+并对照触发频率表自行调整，并且记住真正给风险兜底的是持仓上限。
+
+**它不替代 `tools/analyze.py`，而是指向它。** 带宽建议给的是 p90，但 p90 只是
+曲线上的一个点——**带宽本身就是「触发频率」与「每次往返收益」之间的取舍**，
+而只有 analyze.py 会把这条曲线列成表。所以告警里会直接打印查看该表的完整命令，
+并且把 `--fees-bps` 按你的配置填好（analyze.py 该参数默认为 0 且不读取配置，
+monitor 替你写上，免得这个坑一直开着）。两者各自实现同一套统计，
+`tests/test_analyze_agreement.py` 会把 analyze.py 当黑盒运行并断言其输出与
+monitor 一致，确保二者不会漂移。
+
+上表所有阈值都可以用命令行参数调整（`--drift-warn`、`--skew-ratio`、
+`--max-age-min` 等）；加 `--json` 可输出同样内容的机器可读格式，其中每条告警
+带 `action` 字段，`measured` 旁边还多一个 `would_fire`（改后触发数）。
+
 ## 配置说明
 
 策略在 `config.yaml`（严格校验——未知键名直接报错），密钥在 `.env`。
@@ -198,6 +332,7 @@ entropy_arb/engine.py    双交易所策略主循环
 entropy_arb/dashboard.py Rich 终端仪表盘
 entropy_arb/recorder.py  分钟级盘口数据采集
 tools/analyze.py         minutes.csv -> 阈值建议
+tools/monitor.py         配置失效告警
 tests/                   python3 -m pytest tests/
 ```
 
